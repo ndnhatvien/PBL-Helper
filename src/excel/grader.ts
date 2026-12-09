@@ -35,6 +35,7 @@ export interface GraderExportInput {
 
 const HEADERS = [
   "studentKey",
+  "STT",
   "Mã nhóm",
   "MSSV",
   "Họ tên",
@@ -59,22 +60,24 @@ export function buildGraderWorkbook(
     .sort((a, b) => a.groupCode.localeCompare(b.groupCode, "vi"));
 
   const rows: unknown[][] = [
-    ["PHIẾU CHẤM ĐIỂM PBL"],
-    ["Đợt thi", input.batch.name],
-    ["Mã đợt (không xóa)", input.batch.id],
-    ["Giảng viên chấm", grader.displayName],
-    ["Mã giảng viên (không xóa)", grader.id],
-    ["Phòng", grader.room?.trim() ? grader.room.trim() : "—"],
-    ["Thang điểm", `${input.batch.scoreConfig.min}–${input.batch.scoreConfig.max}, tối đa ${input.batch.scoreConfig.decimals} chữ số thập phân`],
+    [null, "PHIẾU CHẤM ĐIỂM PBL"],
+    [null, "Đợt thi", input.batch.name],
+    [null, "Mã đợt (không xóa)", input.batch.id],
+    [null, "Giảng viên chấm", grader.displayName],
+    [null, "Mã giảng viên (không xóa)", grader.id],
+    [null, "Phòng", grader.room?.trim() ? grader.room.trim() : "—"],
+    [null, "Thang điểm", `${input.batch.scoreConfig.min}–${input.batch.scoreConfig.max}, tối đa ${input.batch.scoreConfig.decimals} chữ số thập phân`],
     [
+      null,
       "Hướng dẫn",
-      "Chỉ nhập điểm vào cột Điểm (cột I). Cột G (Tên HP) và H (GVHD) được ẩn để thuận tiện nhập điểm (Unhide nếu cần xem). Không sửa hoặc xóa cột studentKey (cột A ẩn) và các dòng mã phía trên. Lưu file .xlsx và gửi lại cho điều phối viên.",
+      "Chỉ nhập điểm vào cột Điểm (cột J). Cột H (Tên HP) và I (GVHD) được ẩn để thuận tiện nhập điểm (Unhide nếu cần xem). Không sửa hoặc xóa cột studentKey (cột A ẩn) và các dòng mã phía trên. Lưu file .xlsx và gửi lại cho điều phối viên.",
     ],
     [],
     HEADERS,
   ];
 
   let studentCount = 0;
+  let stt = 1;
   for (const group of graderGroups) {
     const groupMembers = input.members
       .filter((member) => member.groupId === group.id)
@@ -99,6 +102,7 @@ export function buildGraderWorkbook(
       const score = scoreByStudent.get(student.id);
       rows.push([
         student.id,
+        stt,
         group.groupCode,
         student.mssv,
         student.name,
@@ -110,12 +114,14 @@ export function buildGraderWorkbook(
         "",
       ]);
       studentCount += 1;
+      stt += 1;
     }
   }
 
   const sheet = XLSX.utils.aoa_to_sheet(rows);
   sheet["!cols"] = [
     { wch: 38, hidden: true },
+    { wch: 6 },
     { wch: 14 },
     { wch: 14 },
     { wch: 26 },
@@ -130,7 +136,7 @@ export function buildGraderWorkbook(
   const headerExcelRow = headerRowIdx >= 0 ? headerRowIdx + 1 : 10;
   const dataStartExcelRow = headerExcelRow + 1;
   sheet["!autofilter"] = {
-    ref: `A${headerExcelRow}:J${Math.max(rows.length, headerExcelRow)}`,
+    ref: `A${headerExcelRow}:K${Math.max(rows.length, headerExcelRow)}`,
   };
   sheet["!freeze"] = `A${dataStartExcelRow}`;
 

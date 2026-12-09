@@ -10,6 +10,8 @@ import { applyAssignments, getWorkbookLabel, updateGroup, updateLecturer } from 
 import { isBarredGroupCode } from "../utils/text";
 import { Badge, EditableRoomCell, EmptyState, Notice, PageHeader } from "./shared";
 import { LecturersPanel } from "./LecturersPanel";
+import { exportAdvisorWorkbooks, type AdvisorExportFile } from "../excel/advisor";
+import { downloadBlob, arrayBufferToBlob } from "../utils/base64";
 
 export function AssignmentPage({
   data,
@@ -31,6 +33,7 @@ export function AssignmentPage({
   onCloseNotice: () => void;
 }) {
   const [mode, setMode] = useState<BalanceMode>("groups");
+  const [lastAdvisorExport, setLastAdvisorExport] = useState<AdvisorExportFile[]>([]);
   const groupViews = useMemo(() => getGroupViews(context), [context]);
   const barredCount = useMemo(
     () => groupViews.filter((v) => isBarredGroupCode(v.group.groupCode)).length,
@@ -137,6 +140,40 @@ export function AssignmentPage({
     onNotice(
       "success",
       `Đã gợi ý phân công theo ${mode === "students" ? "số sinh viên" : "số nhóm"} (Ưu tiên: không chấm SV hướng dẫn, tối thiểu số bảng điểm <= 2). Có thể chỉnh thủ công từng nhóm.`,
+    );
+  }
+
+  function handleExportForAdvisors() {
+    if (!batch) {
+      onNotice("danger", "Chưa chọn đợt thi.");
+      return;
+    }
+    if (context.sourceWorkbooks.length === 0) {
+      onNotice("danger", "Chưa có file gốc để xuất. Hãy nhập file ở Bước 2 trước.");
+      return;
+    }
+
+    const files = exportAdvisorWorkbooks({
+      batch,
+      students: context.students,
+      groups: context.groups,
+      members: context.members,
+      lecturers: context.lecturers,
+      sourceWorkbooks: context.sourceWorkbooks,
+    });
+
+    setLastAdvisorExport(files);
+
+    // Tự động tải các file
+    files.forEach((file, index) => {
+      window.setTimeout(() => {
+        downloadBlob(arrayBufferToBlob(file.buffer), file.fileName);
+      }, index * 250);
+    });
+
+    onNotice(
+      "success",
+      `Đã tạo ${files.length} file danh sách cho GVHD. Nếu trình duyệt chặn tải nhiều file, hãy dùng nút tải từng file bên dưới.`,
     );
   }
 
@@ -345,6 +382,91 @@ export function AssignmentPage({
             </table>
           </div>
         )}
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Xuất danh sách cho GVHD</h2>
+            <p className="muted">
+              Xuất file Excel dựa trên file gốc đã nhập, bổ sung 2 cột: <strong>Phòng</strong> (Phòng chấm) và <strong>GV Chấm thi</strong>.
+              GVHD có thể chuyển danh sách này cho sinh viên để biết phòng chấm và giảng viên chấm.
+            </p>
+          </div>
+          {context.sourceWorkbooks.length > 0 ? (
+            <button type="button" className="button" onClick={handleExportForAdvisors}>
+              Xuất tất cả ({context.sourceWorkbooks.length} file)
+            </button>
+          ) : null}
+        </div>
+
+        {context.sourceWorkbooks.length === 0 ? (
+          <EmptyState title="Chưa có file gốc">
+            Hãy nhập file danh sách sinh viên ở Bước 2 trước.
+          </EmptyState>
+        ) : (
+          <div>
+            <Notice tone="info">
+              File xuất sẽ giữ nguyên định dạng file gốc và thêm 2 cột mới ở cuối.
+              Tên file sẽ có prefix <code>PhanCong_</code> để phân biệt với file gốc.
+            </Notice>
+
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>File gốc</th>
+                    <th>Sheet</th>
+                    <th>Số sinh viên</th>
+                    <th>File xuất dự kiến</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {context.sourceWorkbooks.map((wb) => {
+                    const studentCount = context.students.filter(
+                      (s) => s.sourceWorkbookId === wb.id,
+                    ).length;
+                    return (
+                      <tr key={wb.id}>
+                        <td>{wb.fileName}</td>
+                        <td><Badge tone="info">{wb.sheetName}</Badge></td>
+                        <td>{studentCount} SV</td>
+                        <td>
+                          <code>PhanCong_{wb.fileName}</code>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {lastAdvisorExport.length > 0 ? (
+          <div style={{ marginTop: "24px" }}>
+            <h3>File vừa tạo</h3>
+            <div className="download-list">
+              {lastAdvisorExport.map((file) => (
+                <div className="download-item" key={file.workbook.id}>
+                  <div>
+                    <strong>{file.fileName}</strong>
+                    <small>
+                      {file.studentCount} sinh viên · Từ file gốc: {file.workbook.fileName}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="button small secondary"
+                    onClick={() => downloadBlob(arrayBufferToBlob(file.buffer), file.fileName)}
+                  >
+                    Tải lại
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </section>
     </div>
   );
