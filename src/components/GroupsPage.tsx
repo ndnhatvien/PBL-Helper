@@ -366,7 +366,7 @@ export function GroupsPage({
       mode,
       {
         weights: Object.fromEntries(
-          activeLecturers.map((l) => [l.id, l.gradingWeight ?? 1]),
+          activeLecturers.map((l) => [l.id, Math.min(2, l.gradingWeight ?? 1)]),
         ),
       },
     );
@@ -580,13 +580,13 @@ export function GroupsPage({
                         />
                         {(row.lecturer.gradingWeight ?? 1) > 1 ? (
                           <select
-                            value={String(row.lecturer.gradingWeight)}
-                            title="Hệ số tải so với GV thường"
+                            value={String(Math.min(2, row.lecturer.gradingWeight ?? DEFAULT_PRIORITY_WEIGHT))}
+                            title="Hệ số tải so với GV thường (1.1 – 2)"
                             onChange={(e) =>
                               setLecturerWeight(row.lecturer, Number(e.target.value))
                             }
                           >
-                            {[1.25, 1.5, 1.75, 2, 2.5, 3].map((w) => (
+                            {[1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2].map((w) => (
                               <option key={w} value={String(w)}>
                                 ×{w}
                               </option>
