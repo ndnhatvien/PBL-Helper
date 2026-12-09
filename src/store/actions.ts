@@ -768,6 +768,7 @@ export function deleteGroup(data: AppData, groupId: string): AppData {
 export function autoCreateGroupsFromSource(
   data: AppData,
   batchId: string,
+  options: { onlyStudentIds?: Set<string> } = {},
 ): {
   data: AppData;
   createdCount: number;
@@ -797,7 +798,9 @@ export function autoCreateGroupsFromSource(
   );
 
   const availableStudents = batchStudents.filter(
-    (s) => !existingMemberStudentIds.has(s.id),
+    (s) =>
+      !existingMemberStudentIds.has(s.id) &&
+      (!options.onlyStudentIds || options.onlyStudentIds.has(s.id)),
   );
 
   const studentsWithGroup = availableStudents.filter(

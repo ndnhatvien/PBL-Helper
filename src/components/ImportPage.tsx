@@ -17,6 +17,8 @@ import {
 } from "../excel/importWorkbook";
 import { Badge, EmptyState, Notice, PageHeader } from "./shared";
 import { LecturersPanel } from "./LecturersPanel";
+import { applyWorkbookUpdate } from "../store/workbookUpdate";
+import { WorkbookUpdateModal } from "./WorkbookUpdateModal";
 
 interface ImportPageProps {
   data: AppData;
@@ -69,6 +71,15 @@ export function ImportPage({
   const [editingWorkbook, setEditingWorkbook] = useState<SourceWorkbook | null>(null);
   const [editingAdvisors, setEditingAdvisors] = useState<string[]>([""]);
   const [editingPrefix, setEditingPrefix] = useState<string>("");
+  const [conflictingWorkbook, setConflictingWorkbook] = useState<{
+    oldWorkbook: SourceWorkbook;
+    newWorkbook: PendingWorkbook;
+  } | null>(null);
+  const [updateTarget, setUpdateTarget] = useState<{
+    workbook: SourceWorkbook;
+    pending: PendingWorkbook;
+  } | null>(null);
+  const [updatingWorkbookId, setUpdatingWorkbookId] = useState<string | null>(null);
 
   const existingStudents = useMemo(
     () => data.students.filter((student) => student.batchId === batch?.id),
@@ -168,6 +179,7 @@ export function ImportPage({
     setLocalError(null);
     const loaded: PendingWorkbook[] = [];
     const errors: string[] = [];
+
     for (const file of Array.from(files)) {
       if (!/\.(xlsx|xls)$/i.test(file.name)) {
         errors.push(`"${file.name}" không phải file .xlsx/.xls.`);
@@ -179,7 +191,33 @@ export function ImportPage({
         );
       }
       try {
-        loaded.push(await analyzeFile(file));
+        const newWorkbook = await analyzeFile(file);
+
+        // Chỉ kiểm tra conflict khi người dùng chọn 1 file duy nhất
+        if (files.length === 1) {
+          const existingByName = sourceWorkbooks.find(
+            (wb) => wb.fileName === newWorkbook.fileName,
+          );
+          const newCourseCode = newWorkbook.metaCourseCode?.trim() ?? "";
+          const existingByCourse = newCourseCode
+            ? sourceWorkbooks.find(
+                (wb) => (wb.metaCourseCode?.trim() ?? "") === newCourseCode,
+              )
+            : null;
+
+          const conflicting = existingByName || existingByCourse;
+
+          if (conflicting) {
+            setConflictingWorkbook({
+              oldWorkbook: conflicting,
+              newWorkbook,
+            });
+            setLoading(false);
+            return;
+          }
+        }
+
+        loaded.push(newWorkbook);
       } catch (error) {
         errors.push(
           `Không đọc được "${file.name}": ${error instanceof Error ? error.message : "lỗi không xác định"}`,
@@ -195,6 +233,114 @@ export function ImportPage({
       );
     }
     setLoading(false);
+  }
+
+  /**
+   * Đọc file Excel mới dùng để cập nhật một file nguồn đã nhập. Nếu tự dò không ra cột MSSV
+   * thì thử lại theo sheet / dòng tiêu đề / ánh xạ cột của file cũ.
+   */
+  function prepareUpdatePending(
+    wb: SourceWorkbook,
+    analyzed: PendingWorkbook,
+  ): PendingWorkbook {
+    let result = analyzed;
+    const needsFallback =
+      analyzed.mapping.mssv === null ||
+      analyzed.rows.length === 0 ||
+      (analyzed.sheetNames.includes(wb.sheetName) && analyzed.sheetName !== wb.sheetName);
+    if (needsFallback && analyzed.sheetNames.includes(wb.sheetName)) {
+      try {
+        const retry = analyzeWorkbook({
+          fileName: analyzed.fileName,
+          fileSize: analyzed.fileSize,
+          base64: analyzed.originalBase64,
+          sheetName: wb.sheetName,
+        }).pending;
+        result =
+          retry.mapping.mssv !== null && retry.rows.length > 0
+            ? retry
+            : analyzeWorkbook({
+                fileName: analyzed.fileName,
+                fileSize: analyzed.fileSize,
+                base64: analyzed.originalBase64,
+                sheetName: wb.sheetName,
+                headerRow: wb.headerRow,
+                mapping: wb.mapping,
+              }).pending;
+      } catch {
+        result = analyzed;
+      }
+    }
+    return result;
+  }
+
+  async function handleUpdateFile(wb: SourceWorkbook, file: File | undefined) {
+    if (!file) return;
+    if (!/\.(xlsx|xls)$/i.test(file.name)) {
+      setLocalError(`"${file.name}" không phải file .xlsx/.xls.`);
+      return;
+    }
+    setUpdatingWorkbookId(wb.id);
+    setLocalError(null);
+    try {
+      const analyzed = await analyzeFile(file);
+      setUpdateTarget({ workbook: wb, pending: prepareUpdatePending(wb, analyzed) });
+    } catch (error) {
+      setLocalError(
+        `Không đọc được "${file.name}": ${error instanceof Error ? error.message : "lỗi không xác định"}`,
+      );
+    } finally {
+      setUpdatingWorkbookId(null);
+    }
+  }
+
+  function handleConfirmUpdate() {
+    if (!updateTarget) return;
+    const result = applyWorkbookUpdate(data, updateTarget.workbook.id, updateTarget.pending);
+    if (result.error || !result.summary) {
+      onNotice("danger", result.error ?? "Không cập nhật được file nguồn.");
+      return;
+    }
+    setData(result.data);
+    const s = result.summary;
+    const groupInfo =
+      s.newGroups > 0 || s.removedGroups > 0 || s.movedGroup > 0
+        ? ` Nhóm: ${s.movedGroup} SV đổi nhóm, tạo ${s.newGroups} nhóm mới, xóa ${s.removedGroups} nhóm rỗng${s.newGroups > 0 ? " — nhớ phân công chấm cho nhóm mới ở Bước 3" : ""}.`
+        : "";
+    onNotice(
+      "success",
+      `Đã cập nhật "${updateTarget.workbook.fileName}" từ "${updateTarget.pending.fileName}": thêm ${s.added}, cập nhật ${s.changed}, xóa ${s.removed}, giữ nguyên ${s.unchanged} SV.${groupInfo}`,
+    );
+    setUpdateTarget(null);
+  }
+
+  function handleUpdateFromConflict() {
+    if (!conflictingWorkbook) return;
+    setUpdateTarget({
+      workbook: conflictingWorkbook.oldWorkbook,
+      pending: prepareUpdatePending(
+        conflictingWorkbook.oldWorkbook,
+        conflictingWorkbook.newWorkbook,
+      ),
+    });
+    setConflictingWorkbook(null);
+  }
+
+  function handleKeepBoth() {
+    if (!conflictingWorkbook) return;
+
+    setPending((previous) => [...previous, conflictingWorkbook.newWorkbook]);
+
+    onNotice(
+      "info",
+      `Đã thêm file mới "${conflictingWorkbook.newWorkbook.fileName}". File cũ "${conflictingWorkbook.oldWorkbook.fileName}" vẫn được giữ.`,
+    );
+
+    setConflictingWorkbook(null);
+  }
+
+  function handleCancelConflict() {
+    setConflictingWorkbook(null);
   }
 
   function reanalyze(
@@ -708,6 +854,26 @@ export function ImportPage({
                             >
                               ✏️ Sửa GVHD / Tiền tố
                             </button>
+                            <label
+                              className="button small secondary"
+                              title="Tải lên file Excel mới để cập nhật danh sách SV của file này (giữ nhóm, phân công, điểm của SV còn lại)"
+                              style={{
+                                cursor: updatingWorkbookId ? "wait" : "pointer",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {updatingWorkbookId === workbook.id ? "Đang đọc..." : "🔄 Cập nhật Excel"}
+                              <input
+                                type="file"
+                                accept=".xlsx,.xls"
+                                hidden
+                                disabled={updatingWorkbookId !== null}
+                                onChange={(event) => {
+                                  void handleUpdateFile(workbook, event.target.files?.[0]);
+                                  event.target.value = "";
+                                }}
+                              />
+                            </label>
                             <button
                               type="button"
                               className="button small ghost"
@@ -957,6 +1123,94 @@ export function ImportPage({
         onDataChange={setData}
         onNotice={onNotice}
       />
+
+      {updateTarget ? (
+        <WorkbookUpdateModal
+          data={data}
+          workbook={updateTarget.workbook}
+          pending={updateTarget.pending}
+          onCancel={() => setUpdateTarget(null)}
+          onConfirm={handleConfirmUpdate}
+        />
+      ) : null}
+
+      {conflictingWorkbook && (
+        <div
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0, 0, 0, 0.5)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+          }}
+          onClick={handleCancelConflict}
+        >
+          <div
+            style={{
+              backgroundColor: "white",
+              borderRadius: "8px",
+              padding: "24px",
+              maxWidth: "600px",
+              width: "90%",
+              boxShadow: "0 4px 12px rgba(0, 0, 0, 0.15)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 style={{ marginTop: 0, marginBottom: "16px" }}>⚠️ File đã tồn tại</h2>
+            <p>
+              File <strong>{conflictingWorkbook.newWorkbook.fileName}</strong> trùng với file đã import trước đó:
+            </p>
+            <ul style={{ marginLeft: "20px", lineHeight: "1.8" }}>
+              <li>
+                <strong>File cũ:</strong> {conflictingWorkbook.oldWorkbook.fileName}
+              </li>
+              <li>
+                <strong>Mã học phần:</strong>{" "}
+                {conflictingWorkbook.oldWorkbook.metaCourseCode || "—"}
+              </li>
+              <li>
+                <strong>Đã import:</strong>{" "}
+                {batchStudents.filter(
+                  (s) => s.sourceWorkbookId === conflictingWorkbook.oldWorkbook.id,
+                ).length}{" "}
+                sinh viên
+              </li>
+            </ul>
+            <Notice tone="info">
+              <strong>Gợi ý:</strong> Chọn "Cập nhật file cũ" để đối chiếu theo MSSV: thêm SV mới,
+              cập nhật thông tin, xóa SV không còn trong file; SV còn lại giữ nguyên nhóm, phân
+              công chấm và điểm. Bạn sẽ xem trước thay đổi trước khi xác nhận.
+            </Notice>
+            <div
+              style={{
+                display: "flex",
+                gap: "12px",
+                marginTop: "24px",
+                justifyContent: "flex-end",
+              }}
+            >
+              <button
+                type="button"
+                className="button secondary"
+                onClick={handleCancelConflict}
+              >
+                Hủy
+              </button>
+              <button type="button" className="button secondary" onClick={handleKeepBoth}>
+                Giữ cả hai
+              </button>
+              <button type="button" className="button" onClick={handleUpdateFromConflict}>
+                🔄 Cập nhật file cũ
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
