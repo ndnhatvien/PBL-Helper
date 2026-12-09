@@ -86,7 +86,9 @@ export function addLecturer(
 export function updateLecturer(
   data: AppData,
   lecturerId: string,
-  patch: Partial<Pick<Lecturer, "displayName" | "email" | "active" | "room">>,
+  patch: Partial<
+    Pick<Lecturer, "displayName" | "email" | "active" | "room" | "gradingWeight">
+  >,
 ): AppData {
   return {
     ...data,

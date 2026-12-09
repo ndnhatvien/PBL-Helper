@@ -230,4 +230,50 @@ describe("phân công giảng viên chấm", () => {
     expect(result.assignments["g7"]).toBeDefined();
     expect(Object.keys(result.assignments)).toHaveLength(3);
   });
+
+  it("GV ưu tiên chấm nhiều nhận khối lượng theo hệ số, GV khác chia đều phần còn lại", () => {
+    const many: AssignmentGroupInput[] = Array.from({ length: 18 }, (_, i) => ({
+      id: `g${i}`,
+      groupCode: `N${String(i + 1).padStart(2, "0")}`,
+      studentCount: 3,
+    }));
+    const result = suggestAssignment(many, ["gv1", "gv2", "gv3", "gv4"], "groups", {
+      weights: { gv2: 1.5 },
+    });
+    const byId = new Map(result.workload.map((w) => [w.lecturerId, w]));
+    expect(byId.get("gv2")?.groupCount).toBe(6);
+    expect(byId.get("gv2")?.isPriority).toBe(true);
+    for (const id of ["gv1", "gv3", "gv4"]) expect(byId.get(id)?.groupCount).toBe(4);
+  });
+
+  it("GV thường tối đa 2 bảng điểm, GV ưu tiên tối đa 3 bảng điểm", () => {
+    // 6 bảng điểm nhỏ lẻ kích thước khác nhau, mỗi bảng do 1 GVHD (bị loại trừ).
+    const sizes = [9, 7, 6, 5, 4, 3];
+    const lecturers = ["L1", "L2", "L3", "L4", "L5", "L6"];
+    const testGroups: AssignmentGroupInput[] = [];
+    sizes.forEach((count, idx) => {
+      for (let i = 1; i <= count; i += 1) {
+        testGroups.push({
+          id: `wb${idx}_g${i}`,
+          groupCode: `WB${idx}-N${i}`,
+          studentCount: 3,
+          sourceWorkbookId: `wb${idx}`,
+          excludedLecturerIds: [lecturers[idx]],
+        });
+      }
+    });
+    const result = suggestAssignment(testGroups, lecturers, "groups", {
+      weights: { L6: 2 },
+    });
+    expect(result.unassignedGroupIds).toHaveLength(0);
+    expect(result.workbookLimitViolations).toBe(0);
+    for (const w of result.workload) {
+      expect(w.workbookIds?.length ?? 0).toBeLessThanOrEqual(w.isPriority ? 3 : 2);
+      expect(w.groupCount).toBe(w.target);
+    }
+    const l6 = result.workload.find((w) => w.lecturerId === "L6")!;
+    expect(l6.groupCount).toBeGreaterThan(
+      Math.max(...result.workload.filter((w) => !w.isPriority).map((w) => w.groupCount)),
+    );
+  });
 });

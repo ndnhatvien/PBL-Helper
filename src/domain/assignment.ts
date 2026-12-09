@@ -10,6 +10,19 @@ export interface AssignmentGroupInput {
 
 export type BalanceMode = "students" | "groups";
 
+export interface AssignmentOptions {
+  /**
+   * Hệ số tải theo giảng viên (mặc định 1). GV có hệ số > 1 là "GV ưu tiên chấm nhiều":
+   * nhận khối lượng tỉ lệ thuận với hệ số và được phép chấm tối đa
+   * `maxWorkbooksPerPriorityLecturer` bảng điểm.
+   */
+  weights?: Record<string, number>;
+  /** Số bảng điểm tối đa cho GV thường (mặc định 2). */
+  maxWorkbooksPerLecturer?: number;
+  /** Số bảng điểm tối đa cho GV ưu tiên chấm nhiều (mặc định 3). */
+  maxWorkbooksPerPriorityLecturer?: number;
+}
+
 export interface AssignmentResult {
   assignments: Record<string, string>;
   workload: Array<{
@@ -17,64 +30,74 @@ export interface AssignmentResult {
     groupCount: number;
     studentCount: number;
     workbookIds?: string[];
+    /** Khối lượng mục tiêu (số nhóm hoặc số SV tùy chế độ). */
+    target?: number;
+    isPriority?: boolean;
   }>;
   unassignedGroupIds: string[];
+  /** Số GV buộc phải vượt giới hạn bảng điểm (chỉ xảy ra khi không còn cách nào khác). */
+  workbookLimitViolations?: number;
 }
 
-interface LecturerState {
-  lecturerId: string;
-  groupCount: number;
-  studentCount: number;
+/** Số GV ưu tiên chấm nhiều tối đa. */
+export const MAX_PRIORITY_GRADERS = 3;
+export const DEFAULT_PRIORITY_WEIGHT = 1.5;
+
+const DEFAULT_CLUSTER = "_default";
+
+interface Ctx {
   groups: AssignmentGroupInput[];
-  clusterCounts: Map<string, number>;
+  clusterOf: string[];
+  size: number[];
+  /** excluded[g] = tập chỉ số GV bị loại trừ khỏi nhóm g. */
+  excluded: Array<Set<number>>;
+  lecturerIds: string[];
+  target: number[];
+  maxClusters: number[];
+  isPriority: boolean[];
+  mode: BalanceMode;
+  clusters: Array<{ id: string; groupIdx: number[]; eligibleCount: number; totalSize: number }>;
+}
+
+interface Solution {
+  assign: number[];
+  load: number[];
+  groupCount: number[];
+  studentCount: number[];
+  clusterCounts: Array<Map<string, number>>;
+  unassigned: number;
+}
+
+interface Score {
+  unassigned: number;
+  violations: number;
+  imbalance: number;
+  pieces: number;
+  spread: number;
 }
 
 /**
  * Gợi ý phân công nhóm PBL cho giảng viên chấm.
  *
- * Quy tắc bắt buộc & tiêu chí tối ưu:
- * 1. Giảng viên chấm KHÔNG ĐƯỢC CHẤM nhóm/sinh viên mình hướng dẫn (loại trừ excludedLecturerIds).
- * 2. Nhóm là đơn vị phân công, không chia nhỏ thành viên của một nhóm.
- * 3. Cân bằng khối lượng tuyệt đối:
- *    - Chế độ "groups" (mặc định): Chênh lệch số nhóm giữa các GV tối đa <= 1 (công bằng tuyệt đối).
- *    - Chế độ "students": Cân bằng số sinh viên, đồng thời giữ chênh lệch số nhóm <= 2.
- * 4. Gom cụm theo bảng điểm (Bin Packing & Block Consolidation):
- *    - Ưu tiên tối đa 1 giảng viên chấm các nhóm thuộc cùng 1 bảng điểm.
- *    - Chống bỏ đói giảng viên hướng dẫn (Anti-Starvation): Giảng viên hướng dẫn các lớp lớn
- *      được ưu tiên nhận các bảng điểm khác sớm để không bị dồn mảnh vụn về sau.
- * 5. Tinh chỉnh đa chặng (Multi-hop BFS Augmenting Path) đảm bảo đạt mức cân bằng tối ưu toán học.
+ * Quy tắc bắt buộc:
+ * 1. GV KHÔNG chấm nhóm mình hướng dẫn (excludedLecturerIds).
+ * 2. Nhóm là đơn vị phân công, không chia nhỏ.
+ * 3. Mỗi GV chấm tối đa 2 bảng điểm; GV ưu tiên chấm nhiều tối đa 3 bảng điểm
+ *    (chỉ vượt khi không còn cách nào khác để phân công hết các nhóm).
+ *
+ * Tiêu chí tối ưu (theo thứ tự): phân công hết nhóm → không vượt giới hạn bảng điểm →
+ * khối lượng sát mục tiêu (chia theo hệ số tải; GV ưu tiên nhận nhiều hơn) → ít mảnh bảng điểm nhất.
+ *
+ * Thuật toán: dựng nghiệm tham lam theo cụm bảng điểm với nhiều thứ tự/chiến lược khác nhau
+ * (đa khởi tạo có seed cố định → kết quả xác định), tinh chỉnh cân bằng bằng đường tăng
+ * nhiều chặng (BFS), rồi chọn nghiệm có điểm tốt nhất.
  */
 export function suggestAssignment(
   groups: AssignmentGroupInput[],
   lecturerIds: string[],
   mode: BalanceMode = "groups",
+  options: AssignmentOptions = {},
 ): AssignmentResult {
-  // Chạy 2 chiến lược tham lam (có/không ưu tiên GV "nhận trọn phần dư" của bảng điểm)
-  // rồi chọn kết quả tốt hơn: ít nhóm chưa phân công hơn, sau đó cân bằng hơn.
-  const base = suggestAssignmentCore(groups, lecturerIds, mode, false);
-  if (base.unassignedGroupIds.length === 0) return base;
-  const alt = suggestAssignmentCore(groups, lecturerIds, mode, true);
-  const spread = (r: AssignmentResult) => {
-    const counts = r.workload.map((w) => w.groupCount);
-    return counts.length > 0 ? Math.max(...counts) - Math.min(...counts) : 0;
-  };
-  if (alt.unassignedGroupIds.length < base.unassignedGroupIds.length) return alt;
-  if (
-    alt.unassignedGroupIds.length === base.unassignedGroupIds.length &&
-    spread(alt) < spread(base)
-  ) {
-    return alt;
-  }
-  return base;
-}
-
-function suggestAssignmentCore(
-  groups: AssignmentGroupInput[],
-  lecturerIds: string[],
-  mode: BalanceMode,
-  preferAbsorb: boolean,
-): AssignmentResult {
-  // Loại trừ các nhóm cấm thi (ký hiệu xxx) khỏi phân công chấm thi
   const eligibleGroups = groups.filter((g) => !isBarredGroupCode(g.groupCode));
 
   if (lecturerIds.length === 0) {
@@ -85,488 +108,470 @@ function suggestAssignmentCore(
     };
   }
 
+  const weights = lecturerIds.map((id) => {
+    const w = options.weights?.[id];
+    return typeof w === "number" && Number.isFinite(w) && w > 0 ? w : 1;
+  });
+  const isPriority = weights.map((w) => w > 1);
+  const maxNormal = options.maxWorkbooksPerLecturer ?? 2;
+  const maxPriority = options.maxWorkbooksPerPriorityLecturer ?? 3;
+
   if (eligibleGroups.length === 0) {
     return {
       assignments: {},
-      workload: lecturerIds.map((id) => ({
+      workload: lecturerIds.map((id, i) => ({
         lecturerId: id,
         groupCount: 0,
         studentCount: 0,
         workbookIds: [],
+        target: 0,
+        isPriority: isPriority[i],
       })),
       unassignedGroupIds: [],
     };
   }
 
-  const states = new Map<string, LecturerState>();
-  for (const lecturerId of lecturerIds) {
-    states.set(lecturerId, {
-      lecturerId,
-      groupCount: 0,
-      studentCount: 0,
-      groups: [],
-      clusterCounts: new Map<string, number>(),
+  const lecturerIndex = new Map(lecturerIds.map((id, i) => [id, i]));
+  const size = eligibleGroups.map((g) => (mode === "groups" ? 1 : Math.max(0, g.studentCount)));
+  const totalSize = size.reduce((a, b) => a + b, 0);
+  const target = computeTargets(totalSize, weights, mode === "groups");
+
+  const clusterOf = eligibleGroups.map((g) => g.sourceWorkbookId?.trim() || DEFAULT_CLUSTER);
+  const excluded = eligibleGroups.map(
+    (g) =>
+      new Set(
+        (g.excludedLecturerIds ?? [])
+          .map((id) => lecturerIndex.get(id))
+          .filter((i): i is number => i !== undefined),
+      ),
+  );
+
+  const clusterMap = new Map<string, number[]>();
+  eligibleGroups.forEach((_, gi) => {
+    const list = clusterMap.get(clusterOf[gi]) ?? [];
+    list.push(gi);
+    clusterMap.set(clusterOf[gi], list);
+  });
+  const clusters = [...clusterMap.entries()].map(([id, groupIdx]) => {
+    const sorted = [...groupIdx].sort((a, b) => {
+      if (mode === "students" && size[b] !== size[a]) return size[b] - size[a];
+      return eligibleGroups[a].groupCode.localeCompare(eligibleGroups[b].groupCode, "vi");
     });
-  }
-
-  const clusterOf = (group: AssignmentGroupInput): string =>
-    group.sourceWorkbookId?.trim() || "_default";
-
-  // Gom nhóm theo cluster (bảng điểm)
-  const clusterGroups = new Map<string, AssignmentGroupInput[]>();
-  for (const group of eligibleGroups) {
-    const cid = clusterOf(group);
-    const list = clusterGroups.get(cid) ?? [];
-    list.push(group);
-    clusterGroups.set(cid, list);
-  }
-
-  // Sắp xếp các cluster theo độ hạn chế (MRV: cụm có ít GV đủ điều kiện hơn sẽ được xếp trước)
-  const clusterList = Array.from(clusterGroups.entries()).map(([clusterId, clusterItems]) => {
-    const eligibleLecturersCount = lecturerIds.filter((lId) =>
-      clusterItems.some((g) => !(g.excludedLecturerIds ?? []).includes(lId)),
+    const eligibleCount = lecturerIds.filter((_, li) =>
+      sorted.some((gi) => !excluded[gi].has(li)),
     ).length;
     return {
-      clusterId,
-      groups: clusterItems,
-      eligibleLecturersCount,
-      totalGroups: clusterItems.length,
-      totalStudents: clusterItems.reduce((acc, g) => acc + g.studentCount, 0),
+      id,
+      groupIdx: sorted,
+      eligibleCount,
+      totalSize: sorted.reduce((acc, gi) => acc + size[gi], 0),
     };
   });
 
-  clusterList.sort((a, b) => {
-    if (a.eligibleLecturersCount !== b.eligibleLecturersCount) {
-      return a.eligibleLecturersCount - b.eligibleLecturersCount;
-    }
-    if (b.totalGroups !== a.totalGroups) {
-      return b.totalGroups - a.totalGroups;
-    }
-    return a.clusterId.localeCompare(b.clusterId);
-  });
+  const ctx: Ctx = {
+    groups: eligibleGroups,
+    clusterOf,
+    size,
+    excluded,
+    lecturerIds,
+    target,
+    maxClusters: isPriority.map((p) => (p ? maxPriority : maxNormal)),
+    isPriority,
+    mode,
+    clusters,
+  };
 
-  const totalGroupsCount = eligibleGroups.length;
-  const numLecturers = lecturerIds.length;
-  const targetGroupsMax = Math.ceil(totalGroupsCount / numLecturers);
-  const targetStudents =
-    eligibleGroups.reduce((acc, g) => acc + g.studentCount, 0) / numLecturers;
+  // Các thứ tự giảng viên để đa khởi tạo.
+  const identity = lecturerIds.map((_, i) => i);
+  const orders: number[][] = [
+    identity,
+    [...identity].reverse(),
+    [...identity].sort((a, b) => weights[b] - weights[a] || a - b),
+    [...identity].sort((a, b) => countExclusions(ctx, b) - countExclusions(ctx, a) || a - b),
+  ];
+  const rand = mulberry32(0x5eed1234);
+  for (let i = 0; i < 24; i += 1) orders.push(shuffle(identity, rand));
 
+  const lowerBoundPieces = clusters.filter((c) => c.id !== DEFAULT_CLUSTER).length;
+
+  let best: Solution | null = null;
+  let bestScore: Score | null = null;
+  outer: for (const order of orders) {
+    for (const bestFit of [true, false]) {
+      for (const clusterOrder of ["mrv", "size"] as const) {
+        const sol = construct(ctx, order, bestFit, clusterOrder);
+        rebalance(ctx, sol);
+        const score = scoreOf(ctx, sol);
+        if (!bestScore || compareScore(score, bestScore) < 0) {
+          best = sol;
+          bestScore = score;
+          if (
+            score.unassigned === 0 &&
+            score.violations === 0 &&
+            score.imbalance === 0 &&
+            score.pieces <= lowerBoundPieces
+          ) {
+            break outer;
+          }
+        }
+      }
+    }
+  }
+
+  const sol = best!;
   const assignments: Record<string, string> = {};
   const unassignedGroupIds: string[] = [];
-
-  for (let clusterIdx = 0; clusterIdx < clusterList.length; clusterIdx += 1) {
-    const cluster = clusterList[clusterIdx];
-
-    // Sắp xếp nhóm trong cluster
-    const sortedInCluster = [...cluster.groups].sort((a, b) => {
-      if (mode === "students") {
-        if (b.studentCount !== a.studentCount) return b.studentCount - a.studentCount;
-      }
-      return a.groupCode.localeCompare(b.groupCode, "vi");
-    });
-
-    for (let groupIdx = 0; groupIdx < sortedInCluster.length; groupIdx += 1) {
-      const group = sortedInCluster[groupIdx];
-      const excluded = new Set(group.excludedLecturerIds ?? []);
-      const eligibleIds = lecturerIds.filter((id) => !excluded.has(id));
-
-      if (eligibleIds.length === 0) {
-        unassignedGroupIds.push(group.id);
-        continue;
-      }
-
-      const cid = clusterOf(group);
-      let chosenCandidateId: string | null = null;
-
-      if (cid !== "_default") {
-        // TIER 1: Các GV đã có nhóm trong cluster này VÀ chưa đạt ngưỡng quota
-        const tier1 = eligibleIds.filter((id) => {
-          const s = states.get(id)!;
-          const hasInCluster = (s.clusterCounts.get(cid) ?? 0) > 0;
-          if (!hasInCluster) return false;
-          if (mode === "groups") {
-            return s.groupCount < targetGroupsMax;
-          }
-          return s.studentCount < targetStudents;
-        });
-
-        if (tier1.length > 0) {
-          tier1.sort((a, b) => {
-            const sa = states.get(a)!;
-            const sb = states.get(b)!;
-            if (mode === "groups") {
-              if (sa.groupCount !== sb.groupCount) return sa.groupCount - sb.groupCount;
-              return sa.studentCount - sb.studentCount;
-            }
-            if (sa.studentCount !== sb.studentCount) return sa.studentCount - sb.studentCount;
-            return sa.groupCount - sb.groupCount;
-          });
-          chosenCandidateId = tier1[0];
-        } else {
-          // TIER 2: Chọn GV bắt đầu nhận cụm này:
-          // QUY TẮC b: Ưu tiên tối đa số bảng điểm tối thiểu (1 hoặc 2 bảng điểm phụ trách).
-          // Nhóm 1: Các GV chưa nhận bảng điểm nào (clusterCounts.size === 0).
-          //         Gán cho GV này sẽ giúp họ phụ trách trọn vẹn 1 bảng điểm duy nhất!
-          const underQuota = eligibleIds.filter((id) => {
-            const s = states.get(id)!;
-            if (mode === "groups") return s.groupCount < targetGroupsMax;
-            return s.studentCount < targetStudents;
-          });
-
-          const candidatesForTier2 = underQuota.length > 0 ? underQuota : eligibleIds;
-
-          const emptyGraders = candidatesForTier2.filter((id) => {
-            const s = states.get(id)!;
-            return s.clusterCounts.size === 0;
-          });
-
-          // Phần còn lại của bảng điểm này (kể cả nhóm hiện tại). Nếu có GV đang phụ trách đúng
-          // 1 bảng điểm và còn đủ chỉ tiêu để nhận TRỌN phần còn lại, ưu tiên GV đó (best-fit)
-          // thay vì mở thêm GV trống — giữ GV trống cho các bảng điểm lớn phía sau.
-          const remainingInCluster = sortedInCluster.slice(groupIdx);
-          const remainingGroupCount = remainingInCluster.length;
-          const remainingStudentCount = remainingInCluster.reduce(
-            (acc, g) => acc + g.studentCount,
-            0,
-          );
-          const capacityOf = (id: string): number => {
-            const s = states.get(id)!;
-            return mode === "groups"
-              ? targetGroupsMax - s.groupCount
-              : targetStudents - s.studentCount;
-          };
-          const remainderNeed = mode === "groups" ? remainingGroupCount : remainingStudentCount;
-          const absorbers = candidatesForTier2.filter((id) => {
-            if (!preferAbsorb) return false;
-            const s = states.get(id)!;
-            if (s.clusterCounts.size !== 1) return false;
-            if (remainingInCluster.some((g) => (g.excludedLecturerIds ?? []).includes(id))) {
-              return false;
-            }
-            return capacityOf(id) >= remainderNeed;
-          });
-
-          if (absorbers.length > 0) {
-            absorbers.sort((a, b) => {
-              const diff = capacityOf(a) - capacityOf(b);
-              if (diff !== 0) return diff;
-              return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
-            });
-            chosenCandidateId = absorbers[0];
-          } else if (emptyGraders.length > 0) {
-            // Dùng chiến lược Anti-Starvation (Least Slack):
-            // Ưu tiên người có ít cơ hội ở các bảng điểm còn lại
-            const remainingClusters = clusterList.slice(clusterIdx);
-            const futureSlack = new Map<string, number>();
-
-            for (const candId of emptyGraders) {
-              let eligibleFutureGroups = 0;
-              for (const rc of remainingClusters) {
-                const hasExclusion = rc.groups.some((g) =>
-                  (g.excludedLecturerIds ?? []).includes(candId),
-                );
-                if (!hasExclusion) {
-                  eligibleFutureGroups += rc.totalGroups;
-                }
-              }
-              const s = states.get(candId)!;
-              const needed = targetGroupsMax - s.groupCount;
-              futureSlack.set(candId, eligibleFutureGroups - needed);
-            }
-
-            emptyGraders.sort((a, b) => {
-              const sa = states.get(a)!;
-              const sb = states.get(b)!;
-              const slackA = futureSlack.get(a) ?? 0;
-              const slackB = futureSlack.get(b) ?? 0;
-              if (slackA !== slackB) return slackA - slackB;
-              if (mode === "groups") {
-                if (sa.groupCount !== sb.groupCount) return sa.groupCount - sb.groupCount;
-              } else {
-                if (sa.studentCount !== sb.studentCount) return sa.studentCount - sb.studentCount;
-              }
-              return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
-            });
-            chosenCandidateId = emptyGraders[0];
-          } else {
-            // Nhóm 2: Các GV chỉ mới nhận <= 1 bảng điểm (clusterCounts.size <= 1) và còn chỉ tiêu
-            // Nhận thêm phần dôi dư của bảng điểm này thì họ chỉ có tối đa 2 bảng điểm!
-            const atMost1Cluster = candidatesForTier2.filter((id) => {
-              const s = states.get(id)!;
-              return s.clusterCounts.size <= 1;
-            });
-
-            if (atMost1Cluster.length === 0) {
-              // Không còn giảng viên nào có <= 1 bảng điểm
-              // Để nhóm này unassigned thay vì gán cho GV đã có >= 2 bảng điểm
-              unassignedGroupIds.push(group.id);
-              continue;
-            }
-
-            atMost1Cluster.sort((a, b) => {
-              const sa = states.get(a)!;
-              const sb = states.get(b)!;
-              // Ưu tiên GV có ít bảng điểm hơn
-              if (sa.clusterCounts.size !== sb.clusterCounts.size) {
-                return sa.clusterCounts.size - sb.clusterCounts.size;
-              }
-              // Ưu tiên GV đang có ít nhóm hơn
-              if (sa.groupCount !== sb.groupCount) {
-                return sa.groupCount - sb.groupCount;
-              }
-              return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
-            });
-            chosenCandidateId = atMost1Cluster[0];
-          }
-        }
-      } else {
-        // Fallback khi không có thông tin bảng điểm (cid === "_default")
-        const candidates = [...eligibleIds].sort((a, b) => {
-          const sa = states.get(a)!;
-          const sb = states.get(b)!;
-          if (mode === "groups") {
-            if (sa.groupCount !== sb.groupCount) return sa.groupCount - sb.groupCount;
-            if (sa.studentCount !== sb.studentCount) return sa.studentCount - sb.studentCount;
-          } else {
-            if (sa.studentCount !== sb.studentCount) return sa.studentCount - sb.studentCount;
-            if (sa.groupCount !== sb.groupCount) return sa.groupCount - sb.groupCount;
-          }
-          return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
-        });
-        chosenCandidateId = candidates[0];
-      }
-
-      // Gán nhóm
-      assignments[group.id] = chosenCandidateId;
-      const chosenState = states.get(chosenCandidateId)!;
-      chosenState.groupCount += 1;
-      chosenState.studentCount += group.studentCount;
-      chosenState.groups.push(group);
-      chosenState.clusterCounts.set(cid, (chosenState.clusterCounts.get(cid) ?? 0) + 1);
-    }
-  }
-
-  // --- BƯỚC TINH CHỈNH 1: CÂN BẰNG TẢI TRỌNG CHẶT CHẼ (Multi-hop BFS Augmenting Path) ---
-  // Tìm đường chuyển nhóm từ GV có nhiều nhóm nhất sang GV có ít nhóm nhất cho đến khi chênh lệch <= 1
-  let changed = true;
-  let iteration = 0;
-  while (changed && iteration < 200) {
-    changed = false;
-    iteration += 1;
-
-    let maxState: LecturerState | null = null;
-    let minState: LecturerState | null = null;
-
-    for (const id of lecturerIds) {
-      const s = states.get(id)!;
-      if (!maxState || s.groupCount > maxState.groupCount) maxState = s;
-      if (!minState || s.groupCount < minState.groupCount) minState = s;
-    }
-
-    if (!maxState || !minState) break;
-
-    const allowedDiff = mode === "groups" ? 1 : 2;
-    if (maxState.groupCount - minState.groupCount <= allowedDiff) break;
-
-    interface TransferEdge {
-      fromId: string;
-      toId: string;
-      group: AssignmentGroupInput;
-    }
-
-    const queue: string[] = [maxState.lecturerId];
-    const visited = new Set<string>([maxState.lecturerId]);
-    const parentEdge = new Map<string, TransferEdge>();
-    let destId: string | null = null;
-
-    while (queue.length > 0) {
-      const currId = queue.shift()!;
-      const currState = states.get(currId)!;
-
-      if (currState.groupCount < maxState.groupCount - allowedDiff) {
-        destId = currId;
-        break;
-      }
-
-      for (const g of currState.groups) {
-        const excluded = new Set(g.excludedLecturerIds ?? []);
-        const gCid = clusterOf(g);
-
-        for (const nextId of lecturerIds) {
-          if (nextId === currId || visited.has(nextId)) continue;
-          if (excluded.has(nextId)) continue;
-
-          // QUY TẮC b: Tối thiểu bảng điểm phụ trách (ưu tiên tối đa 2 bảng điểm)
-          const nextState = states.get(nextId)!;
-          const hasCid = (nextState.clusterCounts.get(gCid) ?? 0) > 0;
-          if (!hasCid && nextState.clusterCounts.size >= 2) {
-            // Không gán thêm bảng điểm thứ 3
-            continue;
-          }
-
-          visited.add(nextId);
-          parentEdge.set(nextId, {
-            fromId: currId,
-            toId: nextId,
-            group: g,
-          });
-          queue.push(nextId);
-        }
-      }
-    }
-
-    if (destId) {
-      let cur = destId;
-      while (cur !== maxState.lecturerId) {
-        const edge = parentEdge.get(cur)!;
-        const g = edge.group;
-        const fromState = states.get(edge.fromId)!;
-        const toState = states.get(edge.toId)!;
-        const cid = clusterOf(g);
-
-        assignments[g.id] = toState.lecturerId;
-
-        fromState.groupCount -= 1;
-        fromState.studentCount -= g.studentCount;
-        fromState.groups = fromState.groups.filter((item) => item.id !== g.id);
-        const fromCount = (fromState.clusterCounts.get(cid) ?? 1) - 1;
-        if (fromCount <= 0) fromState.clusterCounts.delete(cid);
-        else fromState.clusterCounts.set(cid, fromCount);
-
-        toState.groupCount += 1;
-        toState.studentCount += g.studentCount;
-        toState.groups.push(g);
-        toState.clusterCounts.set(cid, (toState.clusterCounts.get(cid) ?? 0) + 1);
-
-        cur = edge.fromId;
-      }
-      changed = true;
-    }
-  }
-
-  // --- BƯỚC TINH CHỈNH 2: GOM CỤM BẢNG ĐIỂM (Block Defragmentation Swaps) ---
-  // Hoán đổi khối nhóm giữa 2 GV nếu làm tăng độ tập trung bảng điểm (giảm phân tán)
-  let swapChanged = true;
-  let swapIteration = 0;
-
-  while (swapChanged && swapIteration < 60) {
-    swapChanged = false;
-    swapIteration += 1;
-
-    for (let i = 0; i < lecturerIds.length; i += 1) {
-      for (let j = i + 1; j < lecturerIds.length; j += 1) {
-        const s1 = states.get(lecturerIds[i])!;
-        const s2 = states.get(lecturerIds[j])!;
-
-        const clusters1 = Array.from(s1.clusterCounts.keys()).filter((k) => k !== "_default");
-        const clusters2 = Array.from(s2.clusterCounts.keys()).filter((k) => k !== "_default");
-
-        for (const c1 of clusters1) {
-          for (const c2 of clusters2) {
-            if (c1 === c2) continue;
-
-            // Tìm các nhóm c1 thuộc s1 mà s2 đủ điều kiện chấm
-            const c1Groups = s1.groups.filter(
-              (g) => clusterOf(g) === c1 && !(g.excludedLecturerIds ?? []).includes(s2.lecturerId),
-            );
-            // Tìm các nhóm c2 thuộc s2 mà s1 đủ điều kiện chấm
-            const c2Groups = s2.groups.filter(
-              (g) => clusterOf(g) === c2 && !(g.excludedLecturerIds ?? []).includes(s1.lecturerId),
-            );
-
-            if (c1Groups.length === 0 || c2Groups.length === 0) continue;
-
-            // Hoán đổi tối đa k nhóm
-            const k = Math.min(c1Groups.length, c2Groups.length);
-            const swap1 = c1Groups.slice(0, k);
-            const swap2 = c2Groups.slice(0, k);
-
-            if (mode === "students") {
-              const st1 = swap1.reduce((sum, g) => sum + g.studentCount, 0);
-              const st2 = swap2.reduce((sum, g) => sum + g.studentCount, 0);
-              if (Math.abs(st1 - st2) > 3) continue;
-            }
-
-            // Tính độ tập trung trước hoán đổi (Sum of squared cluster counts)
-            const count1_c1_before = s1.clusterCounts.get(c1) ?? 0;
-            const count1_c2_before = s1.clusterCounts.get(c2) ?? 0;
-            const count2_c1_before = s2.clusterCounts.get(c1) ?? 0;
-            const count2_c2_before = s2.clusterCounts.get(c2) ?? 0;
-
-            const scoreBefore =
-              count1_c1_before * count1_c1_before +
-              count1_c2_before * count1_c2_before +
-              count2_c1_before * count2_c1_before +
-              count2_c2_before * count2_c2_before;
-
-            const count1_c1_after = count1_c1_before - k;
-            const count1_c2_after = count1_c2_before + k;
-            const count2_c1_after = count2_c1_before + k;
-            const count2_c2_after = count2_c2_before - k;
-
-            const scoreAfter =
-              count1_c1_after * count1_c1_after +
-              count1_c2_after * count1_c2_after +
-              count2_c1_after * count2_c1_after +
-              count2_c2_after * count2_c2_after;
-
-            // QUY TẮC b: Không cho phép hoán đổi nếu làm bất kỳ GV nào vượt quá 2 bảng điểm phụ trách!
-            const nextClusters1Size =
-              s1.clusterCounts.size +
-              (count1_c2_before === 0 ? 1 : 0) -
-              (count1_c1_after === 0 ? 1 : 0);
-            const nextClusters2Size =
-              s2.clusterCounts.size +
-              (count2_c1_before === 0 ? 1 : 0) -
-              (count2_c2_after === 0 ? 1 : 0);
-            if (nextClusters1Size > 2 || nextClusters2Size > 2) continue;
-
-            // Nếu hoán đổi làm tăng độ tập trung bảng điểm rõ rệt
-            if (scoreAfter > scoreBefore) {
-              const swap1Ids = new Set(swap1.map((g) => g.id));
-              const swap2Ids = new Set(swap2.map((g) => g.id));
-
-              for (const g of swap1) assignments[g.id] = s2.lecturerId;
-              for (const g of swap2) assignments[g.id] = s1.lecturerId;
-
-              const st1 = swap1.reduce((sum, g) => sum + g.studentCount, 0);
-              const st2 = swap2.reduce((sum, g) => sum + g.studentCount, 0);
-
-              s1.studentCount += st2 - st1;
-              s2.studentCount += st1 - st2;
-
-              s1.groups = s1.groups.filter((g) => !swap1Ids.has(g.id)).concat(swap2);
-              s2.groups = s2.groups.filter((g) => !swap2Ids.has(g.id)).concat(swap1);
-
-              if (count1_c1_after <= 0) s1.clusterCounts.delete(c1);
-              else s1.clusterCounts.set(c1, count1_c1_after);
-              s1.clusterCounts.set(c2, count1_c2_after);
-
-              if (count2_c2_after <= 0) s2.clusterCounts.delete(c2);
-              else s2.clusterCounts.set(c2, count2_c2_after);
-              s2.clusterCounts.set(c1, count2_c1_after);
-
-              swapChanged = true;
-              break;
-            }
-          }
-          if (swapChanged) break;
-        }
-        if (swapChanged) break;
-      }
-      if (swapChanged) break;
-    }
-  }
-
-  const workload = lecturerIds.map((lecturerId) => {
-    const s = states.get(lecturerId)!;
-    return {
-      lecturerId,
-      groupCount: s.groupCount,
-      studentCount: s.studentCount,
-      workbookIds: Array.from(s.clusterCounts.keys()).filter((k) => k !== "_default"),
-    };
+  sol.assign.forEach((li, gi) => {
+    if (li >= 0) assignments[eligibleGroups[gi].id] = lecturerIds[li];
+    else unassignedGroupIds.push(eligibleGroups[gi].id);
   });
 
-  return { assignments, workload, unassignedGroupIds };
+  return {
+    assignments,
+    workload: lecturerIds.map((lecturerId, li) => ({
+      lecturerId,
+      groupCount: sol.groupCount[li],
+      studentCount: sol.studentCount[li],
+      workbookIds: [...sol.clusterCounts[li].keys()].filter((k) => k !== DEFAULT_CLUSTER),
+      target: target[li],
+      isPriority: isPriority[li],
+    })),
+    unassignedGroupIds,
+    workbookLimitViolations: bestScore!.violations,
+  };
+}
+
+/** Chia tổng khối lượng theo hệ số; chế độ nhóm dùng phương pháp phần dư lớn nhất để ra số nguyên. */
+export function computeTargets(total: number, weights: number[], integer: boolean): number[] {
+  const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+  const raw = weights.map((w) => (total * w) / sumW);
+  if (!integer) return raw;
+  const floors = raw.map((r) => Math.floor(r + 1e-9));
+  let remaining = Math.round(total) - floors.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((r, i) => ({ i, frac: r - floors[i] }))
+    .sort((a, b) => b.frac - a.frac || weights[b.i] - weights[a.i] || a.i - b.i);
+  for (const { i } of order) {
+    if (remaining <= 0) break;
+    floors[i] += 1;
+    remaining -= 1;
+  }
+  return floors;
+}
+
+function countExclusions(ctx: Ctx, li: number): number {
+  return ctx.excluded.reduce((acc, set) => acc + (set.has(li) ? 1 : 0), 0);
+}
+
+function emptySolution(ctx: Ctx): Solution {
+  const n = ctx.lecturerIds.length;
+  return {
+    assign: ctx.groups.map(() => -1),
+    load: new Array(n).fill(0),
+    groupCount: new Array(n).fill(0),
+    studentCount: new Array(n).fill(0),
+    clusterCounts: Array.from({ length: n }, () => new Map<string, number>()),
+    unassigned: 0,
+  };
+}
+
+function realClusterCount(map: Map<string, number>): number {
+  let n = 0;
+  for (const key of map.keys()) if (key !== DEFAULT_CLUSTER) n += 1;
+  return n;
+}
+
+function clusterOk(ctx: Ctx, sol: Solution, li: number, cluster: string): boolean {
+  if (cluster === DEFAULT_CLUSTER) return true;
+  const map = sol.clusterCounts[li];
+  return (map.get(cluster) ?? 0) > 0 || realClusterCount(map) < ctx.maxClusters[li];
+}
+
+function place(ctx: Ctx, sol: Solution, gi: number, li: number) {
+  sol.assign[gi] = li;
+  sol.load[li] += ctx.size[gi];
+  sol.groupCount[li] += 1;
+  sol.studentCount[li] += ctx.groups[gi].studentCount;
+  const c = ctx.clusterOf[gi];
+  sol.clusterCounts[li].set(c, (sol.clusterCounts[li].get(c) ?? 0) + 1);
+}
+
+function unplace(ctx: Ctx, sol: Solution, gi: number) {
+  const li = sol.assign[gi];
+  if (li < 0) return;
+  sol.assign[gi] = -1;
+  sol.load[li] -= ctx.size[gi];
+  sol.groupCount[li] -= 1;
+  sol.studentCount[li] -= ctx.groups[gi].studentCount;
+  const c = ctx.clusterOf[gi];
+  const next = (sol.clusterCounts[li].get(c) ?? 1) - 1;
+  if (next <= 0) sol.clusterCounts[li].delete(c);
+  else sol.clusterCounts[li].set(c, next);
+}
+
+function construct(
+  ctx: Ctx,
+  order: number[],
+  bestFit: boolean,
+  clusterOrder: "mrv" | "size",
+): Solution {
+  const sol = emptySolution(ctx);
+  const rank = new Map(order.map((li, pos) => [li, pos]));
+  const clusters = [...ctx.clusters].sort((a, b) => {
+    if (clusterOrder === "mrv" && a.eligibleCount !== b.eligibleCount) {
+      return a.eligibleCount - b.eligibleCount;
+    }
+    if (b.totalSize !== a.totalSize) return b.totalSize - a.totalSize;
+    return a.id.localeCompare(b.id);
+  });
+  const capOf = (li: number) => ctx.target[li] - sol.load[li];
+
+  for (const cluster of clusters) {
+    let remaining = [...cluster.groupIdx];
+    // Nhóm không có GV nào đủ điều kiện → không thể phân công.
+    remaining = remaining.filter((gi) => {
+      if (ctx.excluded[gi].size >= ctx.lecturerIds.length) {
+        sol.unassigned += 1;
+        return false;
+      }
+      return true;
+    });
+
+    let guard = 0;
+    while (remaining.length > 0 && guard < 1000) {
+      guard += 1;
+      const need = remaining.reduce((acc, gi) => acc + ctx.size[gi], 0);
+      const canServe = (li: number) => remaining.some((gi) => !ctx.excluded[gi].has(li));
+      let cands = order.filter((li) => canServe(li) && clusterOk(ctx, sol, li, cluster.id));
+      if (cands.length === 0) {
+        // Bất khả kháng: chỉ còn cách vượt giới hạn bảng điểm.
+        cands = order.filter(canServe);
+      }
+      if (cands.length === 0) {
+        sol.unassigned += remaining.length;
+        break;
+      }
+      const minSize = Math.min(...remaining.map((gi) => ctx.size[gi]));
+      const withCap = cands.filter((li) =>
+        ctx.mode === "groups" ? capOf(li) >= 1 : capOf(li) >= minSize / 2,
+      );
+      const pool = withCap.length > 0 ? withCap : cands;
+
+      let chosen: number | null = null;
+      const inCluster = pool.filter((li) => (sol.clusterCounts[li].get(cluster.id) ?? 0) > 0);
+      if (inCluster.length > 0) {
+        chosen = argBest(inCluster, (a, b) => capOf(b) - capOf(a) || rank.get(a)! - rank.get(b)!);
+      }
+      if (chosen === null && bestFit) {
+        const fits = pool.filter(
+          (li) =>
+            capOf(li) >= need - 1e-9 && remaining.every((gi) => !ctx.excluded[gi].has(li)),
+        );
+        if (fits.length > 0) {
+          chosen = argBest(
+            fits,
+            (a, b) =>
+              capOf(a) - capOf(b) ||
+              realClusterCount(sol.clusterCounts[b]) - realClusterCount(sol.clusterCounts[a]) ||
+              rank.get(a)! - rank.get(b)!,
+          );
+        }
+      }
+      if (chosen === null) {
+        chosen = argBest(
+          pool,
+          (a, b) =>
+            capOf(b) - capOf(a) ||
+            realClusterCount(sol.clusterCounts[a]) - realClusterCount(sol.clusterCounts[b]) ||
+            rank.get(a)! - rank.get(b)!,
+        );
+      }
+
+      const li = chosen;
+      let budget = withCap.length > 0 ? capOf(li) : 0;
+      const taken = new Set<number>();
+      for (const gi of remaining) {
+        if (ctx.excluded[gi].has(li)) continue;
+        const s = ctx.size[gi];
+        const fitsBudget =
+          ctx.mode === "groups" ? budget >= 1 : budget - s >= -s / 2;
+        if (taken.size === 0 || fitsBudget) {
+          taken.add(gi);
+          place(ctx, sol, gi, li);
+          budget -= s;
+        }
+        if (withCap.length === 0) break; // hết chỉ tiêu: mỗi lượt chỉ giao 1 nhóm
+      }
+      remaining = remaining.filter((gi) => !taken.has(gi));
+    }
+  }
+  return sol;
+}
+
+function argBest(items: number[], cmp: (a: number, b: number) => number): number {
+  let best = items[0];
+  for (let i = 1; i < items.length; i += 1) if (cmp(items[i], best) < 0) best = items[i];
+  return best;
+}
+
+/** Tinh chỉnh cân bằng khối lượng quanh mục tiêu. */
+function rebalance(ctx: Ctx, sol: Solution) {
+  if (ctx.mode === "groups") rebalanceGroups(ctx, sol);
+  else rebalanceStudents(ctx, sol);
+}
+
+/**
+ * Chế độ nhóm: tìm đường tăng nhiều chặng (BFS) từ GV vượt mục tiêu tới GV thiếu mục tiêu,
+ * mỗi cạnh là việc chuyển 1 nhóm hợp lệ (không phải GVHD, không vượt giới hạn bảng điểm).
+ */
+function rebalanceGroups(ctx: Ctx, sol: Solution) {
+  const n = ctx.lecturerIds.length;
+  for (let iter = 0; iter < 500; iter += 1) {
+    const over = [...Array(n).keys()]
+      .filter((li) => sol.load[li] > ctx.target[li])
+      .sort((a, b) => sol.load[b] - ctx.target[b] - (sol.load[a] - ctx.target[a]));
+    if (over.length === 0) return;
+    let moved = false;
+    for (const src of over) {
+      const parent = new Map<number, { from: number; gi: number }>();
+      const visited = new Set<number>([src]);
+      const queue = [src];
+      let dest = -1;
+      while (queue.length > 0 && dest < 0) {
+        const cur = queue.shift()!;
+        if (cur !== src && sol.load[cur] < ctx.target[cur]) {
+          dest = cur;
+          break;
+        }
+        for (let gi = 0; gi < sol.assign.length; gi += 1) {
+          if (sol.assign[gi] !== cur) continue;
+          const c = ctx.clusterOf[gi];
+          for (let next = 0; next < n; next += 1) {
+            if (visited.has(next) || ctx.excluded[gi].has(next)) continue;
+            if (!clusterOk(ctx, sol, next, c)) continue;
+            visited.add(next);
+            parent.set(next, { from: cur, gi });
+            queue.push(next);
+          }
+        }
+      }
+      if (dest >= 0) {
+        // Áp dụng đường đi từ đích ngược về nguồn.
+        const path: Array<{ from: number; to: number; gi: number }> = [];
+        let cur = dest;
+        while (cur !== src) {
+          const edge = parent.get(cur)!;
+          path.push({ from: edge.from, to: cur, gi: edge.gi });
+          cur = edge.from;
+        }
+        for (const step of path) {
+          unplace(ctx, sol, step.gi);
+          place(ctx, sol, step.gi, step.to);
+        }
+        moved = true;
+        break;
+      }
+    }
+    if (!moved) return;
+  }
+}
+
+/** Chế độ sinh viên: chuyển/hoán đổi nhóm nếu giảm tổng bình phương độ lệch so với mục tiêu. */
+function rebalanceStudents(ctx: Ctx, sol: Solution) {
+  const n = ctx.lecturerIds.length;
+  const dev = (li: number, delta = 0) => sol.load[li] + delta - ctx.target[li];
+  for (let iter = 0; iter < 300; iter += 1) {
+    let improved = false;
+    for (let gi = 0; gi < sol.assign.length && !improved; gi += 1) {
+      const a = sol.assign[gi];
+      if (a < 0) continue;
+      const s = ctx.size[gi];
+      const c = ctx.clusterOf[gi];
+      for (let b = 0; b < n && !improved; b += 1) {
+        if (b === a || ctx.excluded[gi].has(b) || !clusterOk(ctx, sol, b, c)) continue;
+        const before = dev(a) ** 2 + dev(b) ** 2;
+        const after = dev(a, -s) ** 2 + dev(b, s) ** 2;
+        if (after < before - 1e-9) {
+          unplace(ctx, sol, gi);
+          place(ctx, sol, gi, b);
+          improved = true;
+        }
+      }
+    }
+    for (let g1 = 0; g1 < sol.assign.length && !improved; g1 += 1) {
+      const a = sol.assign[g1];
+      if (a < 0) continue;
+      for (let g2 = g1 + 1; g2 < sol.assign.length && !improved; g2 += 1) {
+        const b = sol.assign[g2];
+        if (b < 0 || b === a || ctx.clusterOf[g1] !== ctx.clusterOf[g2]) continue;
+        if (ctx.excluded[g1].has(b) || ctx.excluded[g2].has(a)) continue;
+        const d = ctx.size[g1] - ctx.size[g2];
+        if (d === 0) continue;
+        const before = dev(a) ** 2 + dev(b) ** 2;
+        const after = dev(a, -d) ** 2 + dev(b, d) ** 2;
+        if (after < before - 1e-9) {
+          unplace(ctx, sol, g1);
+          unplace(ctx, sol, g2);
+          place(ctx, sol, g1, b);
+          place(ctx, sol, g2, a);
+          improved = true;
+        }
+      }
+    }
+    if (!improved) return;
+  }
+}
+
+function scoreOf(ctx: Ctx, sol: Solution): Score {
+  let violations = 0;
+  let pieces = 0;
+  let imbalance = 0;
+  let maxDev = -Infinity;
+  let minDev = Infinity;
+  for (let li = 0; li < ctx.lecturerIds.length; li += 1) {
+    const k = realClusterCount(sol.clusterCounts[li]);
+    pieces += k;
+    if (k > ctx.maxClusters[li]) violations += 1;
+    const d = sol.load[li] - ctx.target[li];
+    imbalance += Math.abs(d);
+    maxDev = Math.max(maxDev, d);
+    minDev = Math.min(minDev, d);
+  }
+  const unassigned = sol.assign.filter((li) => li < 0).length;
+  return {
+    unassigned,
+    violations,
+    imbalance: ctx.mode === "groups" ? imbalance : Math.round(maxDev - minDev),
+    pieces,
+    spread: Math.round((maxDev - minDev) * 100),
+  };
+}
+
+function compareScore(a: Score, b: Score): number {
+  return (
+    a.unassigned - b.unassigned ||
+    a.violations - b.violations ||
+    a.imbalance - b.imbalance ||
+    a.pieces - b.pieces ||
+    a.spread - b.spread
+  );
+}
+
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffle(items: number[], rand: () => number): number[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }

@@ -4,7 +4,11 @@ import type { AppData } from "../store/store";
 import type { BatchContext } from "../domain/selectors";
 import { filterBatchContext, getAvailableStudents, getGroupViews } from "../domain/selectors";
 import type { BalanceMode } from "../domain/assignment";
-import { suggestAssignment } from "../domain/assignment";
+import {
+  DEFAULT_PRIORITY_WEIGHT,
+  MAX_PRIORITY_GRADERS,
+  suggestAssignment,
+} from "../domain/assignment";
 import { getGroupAdvisorIds } from "../domain/advisor";
 import {
   addGroupMember,
@@ -73,6 +77,22 @@ export function GroupsPage({
   );
   const groupViews = useMemo(() => getGroupViews(context), [context]);
   const activeLecturers = context.lecturers.filter((lecturer) => lecturer.active);
+  const priorityLecturers = activeLecturers.filter((l) => (l.gradingWeight ?? 1) > 1);
+
+  function setLecturerWeight(lecturer: Lecturer, weight: number | undefined) {
+    if (
+      weight !== undefined &&
+      (lecturer.gradingWeight ?? 1) <= 1 &&
+      priorityLecturers.length >= MAX_PRIORITY_GRADERS
+    ) {
+      onNotice(
+        "warning",
+        `Chỉ được chọn tối đa ${MAX_PRIORITY_GRADERS} giảng viên ưu tiên chấm nhiều.`,
+      );
+      return;
+    }
+    setData(updateLecturer(data, lecturer.id, { gradingWeight: weight }));
+  }
   const lecturerById = useMemo(
     () => new Map(context.lecturers.map((lecturer) => [lecturer.id, lecturer])),
     [context.lecturers],
@@ -344,6 +364,11 @@ export function GroupsPage({
       })),
       activeIds,
       mode,
+      {
+        weights: Object.fromEntries(
+          activeLecturers.map((l) => [l.id, l.gradingWeight ?? 1]),
+        ),
+      },
     );
 
     const assignedCount = Object.keys(result.assignments).length;
@@ -365,15 +390,24 @@ export function GroupsPage({
     setData(nextData);
     window.scrollTo({ top: 0, behavior: "smooth" });
 
+    const limitNote =
+      (result.workbookLimitViolations ?? 0) > 0
+        ? ` Lưu ý: ${result.workbookLimitViolations} GV buộc phải vượt giới hạn bảng điểm (do ràng buộc GVHD) — hãy cân nhắc thêm GV hoặc GV ưu tiên.`
+        : "";
+    const priorityNote =
+      priorityLecturers.length > 0
+        ? ` GV ưu tiên chấm nhiều: ${priorityLecturers.map((l) => `${l.displayName} (×${l.gradingWeight})`).join(", ")}.`
+        : "";
+
     if (unassignedCount > 0) {
       onNotice(
         "warning",
-        `${createdCount > 0 ? `Đã tạo ${createdCount} nhóm từ file nguồn. ` : ""}Đã phân công ${assignedCount} nhóm. Còn ${unassignedCount} nhóm chưa thể phân công vì thiếu giảng viên chấm độc lập (các giảng viên còn lại đều là GVHD của nhóm đó). Hãy thêm giảng viên chấm vào đợt.`,
+        `${createdCount > 0 ? `Đã tạo ${createdCount} nhóm từ file nguồn. ` : ""}Đã phân công ${assignedCount} nhóm. Còn ${unassignedCount} nhóm chưa thể phân công vì thiếu giảng viên chấm độc lập (các giảng viên còn lại đều là GVHD của nhóm đó). Hãy thêm giảng viên chấm vào đợt.${limitNote}`,
       );
     } else {
       onNotice(
-        "success",
-        `${createdCount > 0 ? `Đã tự động tạo ${createdCount} nhóm từ file nguồn và ` : ""}Đã gợi ý phân công thành công ${assignedCount} nhóm theo ${mode === "students" ? "số sinh viên" : "số nhóm"} (tuyệt đối không phân công GVHD tự chấm).`,
+        (result.workbookLimitViolations ?? 0) > 0 ? "warning" : "success",
+        `${createdCount > 0 ? `Đã tự động tạo ${createdCount} nhóm từ file nguồn và ` : ""}Đã gợi ý phân công thành công ${assignedCount} nhóm theo ${mode === "students" ? "số sinh viên" : "số nhóm"} (tuyệt đối không phân công GVHD tự chấm; mỗi GV tối đa 2 bảng điểm, GV ưu tiên tối đa 3).${priorityNote}${limitNote}`,
       );
     }
   }
@@ -477,11 +511,29 @@ export function GroupsPage({
           </button>
         </div>
 
+        <div
+          style={{
+            background: "var(--surface-sunken)",
+            border: "1px solid var(--border-soft)",
+            borderRadius: "8px",
+            padding: "10px 14px",
+            margin: "12px 0",
+            fontSize: "0.88rem",
+          }}
+        >
+          ⭐ <strong>GV ưu tiên chấm nhiều</strong> ({priorityLecturers.length}/{MAX_PRIORITY_GRADERS}):
+          tick cột "Ưu tiên" trong bảng dưới (tối đa {MAX_PRIORITY_GRADERS} GV) và chọn hệ số tải. GV ưu
+          tiên nhận số {mode === "students" ? "sinh viên" : "nhóm"} gấp hệ số đó so với GV khác và được chấm tối
+          đa <strong>3 bảng điểm</strong>; các GV còn lại tối đa <strong>2 bảng điểm</strong>. Bấm "Gợi ý phân
+          công tự động" để áp dụng.
+        </div>
+
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Giảng viên chấm</th>
+                <th>Ưu tiên chấm nhiều</th>
                 <th>Email</th>
                 <th>Phòng chấm</th>
                 <th>Số nhóm phụ trách</th>
@@ -493,7 +545,7 @@ export function GroupsPage({
               {workload.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     style={{
                       textAlign: "center",
                       padding: "16px",
@@ -508,6 +560,40 @@ export function GroupsPage({
                   <tr key={row.lecturer.id}>
                     <td>
                       <strong>{row.lecturer.displayName}</strong>
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <input
+                          type="checkbox"
+                          title="Đánh dấu GV ưu tiên chấm nhiều (tối đa 3 GV)"
+                          checked={(row.lecturer.gradingWeight ?? 1) > 1}
+                          disabled={
+                            (row.lecturer.gradingWeight ?? 1) <= 1 &&
+                            priorityLecturers.length >= MAX_PRIORITY_GRADERS
+                          }
+                          onChange={(e) =>
+                            setLecturerWeight(
+                              row.lecturer,
+                              e.target.checked ? DEFAULT_PRIORITY_WEIGHT : undefined,
+                            )
+                          }
+                        />
+                        {(row.lecturer.gradingWeight ?? 1) > 1 ? (
+                          <select
+                            value={String(row.lecturer.gradingWeight)}
+                            title="Hệ số tải so với GV thường"
+                            onChange={(e) =>
+                              setLecturerWeight(row.lecturer, Number(e.target.value))
+                            }
+                          >
+                            {[1.25, 1.5, 1.75, 2, 2.5, 3].map((w) => (
+                              <option key={w} value={String(w)}>
+                                ×{w}
+                              </option>
+                            ))}
+                          </select>
+                        ) : null}
+                      </div>
                     </td>
                     <td>{row.lecturer.email || "—"}</td>
                     <td>
@@ -541,6 +627,12 @@ export function GroupsPage({
                         <span className="muted">—</span>
                       ) : (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                          {row.workbooks.length >
+                          ((row.lecturer.gradingWeight ?? 1) > 1 ? 3 : 2) ? (
+                            <Badge tone="danger">
+                              Vượt giới hạn {(row.lecturer.gradingWeight ?? 1) > 1 ? 3 : 2} bảng điểm
+                            </Badge>
+                          ) : null}
                           {row.workbooks.map((wb, idx) => (
                             <Badge
                               key={idx}

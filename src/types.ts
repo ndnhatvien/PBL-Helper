@@ -101,6 +101,11 @@ export interface Lecturer {
   email: string;
   active: boolean;
   room?: string;
+  /**
+   * Hệ số tải khi phân công chấm (mặc định 1). GV có hệ số > 1 là "GV ưu tiên chấm nhiều"
+   * (tối đa 3 GV mỗi đợt), được phép chấm tối đa 3 bảng điểm.
+   */
+  gradingWeight?: number;
 }
 
 export interface Score {
