@@ -49,6 +49,31 @@ export function suggestAssignment(
   lecturerIds: string[],
   mode: BalanceMode = "groups",
 ): AssignmentResult {
+  // Chạy 2 chiến lược tham lam (có/không ưu tiên GV "nhận trọn phần dư" của bảng điểm)
+  // rồi chọn kết quả tốt hơn: ít nhóm chưa phân công hơn, sau đó cân bằng hơn.
+  const base = suggestAssignmentCore(groups, lecturerIds, mode, false);
+  if (base.unassignedGroupIds.length === 0) return base;
+  const alt = suggestAssignmentCore(groups, lecturerIds, mode, true);
+  const spread = (r: AssignmentResult) => {
+    const counts = r.workload.map((w) => w.groupCount);
+    return counts.length > 0 ? Math.max(...counts) - Math.min(...counts) : 0;
+  };
+  if (alt.unassignedGroupIds.length < base.unassignedGroupIds.length) return alt;
+  if (
+    alt.unassignedGroupIds.length === base.unassignedGroupIds.length &&
+    spread(alt) < spread(base)
+  ) {
+    return alt;
+  }
+  return base;
+}
+
+function suggestAssignmentCore(
+  groups: AssignmentGroupInput[],
+  lecturerIds: string[],
+  mode: BalanceMode,
+  preferAbsorb: boolean,
+): AssignmentResult {
   // Loại trừ các nhóm cấm thi (ký hiệu xxx) khỏi phân công chấm thi
   const eligibleGroups = groups.filter((g) => !isBarredGroupCode(g.groupCode));
 
@@ -140,7 +165,8 @@ export function suggestAssignment(
       return a.groupCode.localeCompare(b.groupCode, "vi");
     });
 
-    for (const group of sortedInCluster) {
+    for (let groupIdx = 0; groupIdx < sortedInCluster.length; groupIdx += 1) {
+      const group = sortedInCluster[groupIdx];
       const excluded = new Set(group.excludedLecturerIds ?? []);
       const eligibleIds = lecturerIds.filter((id) => !excluded.has(id));
 
@@ -194,7 +220,40 @@ export function suggestAssignment(
             return s.clusterCounts.size === 0;
           });
 
-          if (emptyGraders.length > 0) {
+          // Phần còn lại của bảng điểm này (kể cả nhóm hiện tại). Nếu có GV đang phụ trách đúng
+          // 1 bảng điểm và còn đủ chỉ tiêu để nhận TRỌN phần còn lại, ưu tiên GV đó (best-fit)
+          // thay vì mở thêm GV trống — giữ GV trống cho các bảng điểm lớn phía sau.
+          const remainingInCluster = sortedInCluster.slice(groupIdx);
+          const remainingGroupCount = remainingInCluster.length;
+          const remainingStudentCount = remainingInCluster.reduce(
+            (acc, g) => acc + g.studentCount,
+            0,
+          );
+          const capacityOf = (id: string): number => {
+            const s = states.get(id)!;
+            return mode === "groups"
+              ? targetGroupsMax - s.groupCount
+              : targetStudents - s.studentCount;
+          };
+          const remainderNeed = mode === "groups" ? remainingGroupCount : remainingStudentCount;
+          const absorbers = candidatesForTier2.filter((id) => {
+            if (!preferAbsorb) return false;
+            const s = states.get(id)!;
+            if (s.clusterCounts.size !== 1) return false;
+            if (remainingInCluster.some((g) => (g.excludedLecturerIds ?? []).includes(id))) {
+              return false;
+            }
+            return capacityOf(id) >= remainderNeed;
+          });
+
+          if (absorbers.length > 0) {
+            absorbers.sort((a, b) => {
+              const diff = capacityOf(a) - capacityOf(b);
+              if (diff !== 0) return diff;
+              return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
+            });
+            chosenCandidateId = absorbers[0];
+          } else if (emptyGraders.length > 0) {
             // Dùng chiến lược Anti-Starvation (Least Slack):
             // Ưu tiên người có ít cơ hội ở các bảng điểm còn lại
             const remainingClusters = clusterList.slice(clusterIdx);

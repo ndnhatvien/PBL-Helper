@@ -47,7 +47,7 @@ export function exportAdvisorWorkbooks(
   for (const member of input.members) {
     const group = input.groups.find((g) => g.id === member.groupId);
     if (!group) continue;
-    const grader = group.graderId ? lecturerById.get(group.graderId) : null;
+    const grader = group.graderId ? (lecturerById.get(group.graderId) ?? null) : null;
     studentAssignmentMap.set(member.studentId, { group, grader });
   }
 

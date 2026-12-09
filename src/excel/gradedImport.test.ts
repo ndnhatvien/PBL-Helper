@@ -60,13 +60,14 @@ describe("xuất phiếu chấm", () => {
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
     const cols = sheet["!cols"] as Array<{ hidden?: boolean }>;
     expect(cols[0]?.hidden).toBe(true); // Cột A: studentKey
-    expect(cols[6]?.hidden).toBe(true); // Cột G: Tên học phần
-    expect(cols[7]?.hidden).toBe(true); // Cột H: Giảng viên hướng dẫn
+    expect(cols[1]?.hidden).toBeFalsy(); // Cột B: STT
+    expect(cols[7]?.hidden).toBe(true); // Cột H: Tên học phần
+    expect(cols[8]?.hidden).toBe(true); // Cột I: Giảng viên hướng dẫn
 
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
-    const roomRow = matrix.find((row) => row[0] === "Phòng");
+    const roomRow = matrix.find((row) => row[1] === "Phòng");
     expect(roomRow).toBeDefined();
-    expect(roomRow?.[1]).toBe("F201");
+    expect(roomRow?.[2]).toBe("F201");
   });
 
   it("xuất đúng phòng mặc định '—' khi giảng viên chưa được gán phòng", () => {
@@ -89,8 +90,8 @@ describe("xuất phiếu chấm", () => {
     const workbook = readWorkbook(files[0].buffer);
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
-    const roomRow = matrix.find((row) => row[0] === "Phòng");
-    expect(roomRow?.[1]).toBe("—");
+    const roomRow = matrix.find((row) => row[1] === "Phòng");
+    expect(roomRow?.[2]).toBe("—");
   });
 
   it("hỗ trợ thêm và cập nhật phòng chấm cho giảng viên", () => {
