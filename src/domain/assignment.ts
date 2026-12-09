@@ -236,8 +236,15 @@ export function suggestAssignment(
               const s = states.get(id)!;
               return s.clusterCounts.size <= 1;
             });
-            const pool = atMost1Cluster.length > 0 ? atMost1Cluster : candidatesForTier2;
-            pool.sort((a, b) => {
+
+            if (atMost1Cluster.length === 0) {
+              // Không còn giảng viên nào có <= 1 bảng điểm
+              // Để nhóm này unassigned thay vì gán cho GV đã có >= 2 bảng điểm
+              unassignedGroupIds.push(group.id);
+              continue;
+            }
+
+            atMost1Cluster.sort((a, b) => {
               const sa = states.get(a)!;
               const sb = states.get(b)!;
               // Ưu tiên GV có ít bảng điểm hơn
@@ -250,7 +257,7 @@ export function suggestAssignment(
               }
               return lecturerIds.indexOf(a) - lecturerIds.indexOf(b);
             });
-            chosenCandidateId = pool[0];
+            chosenCandidateId = atMost1Cluster[0];
           }
         }
       } else {
