@@ -21,6 +21,8 @@ export interface AssignmentOptions {
   maxWorkbooksPerLecturer?: number;
   /** Số bảng điểm tối đa cho GV ưu tiên chấm nhiều (mặc định 3). */
   maxWorkbooksPerPriorityLecturer?: number;
+  /** Số GV chấm tối đa cho mỗi bảng điểm (mặc định 2). */
+  maxGradersPerWorkbook?: number;
 }
 
 export interface AssignmentResult {
@@ -37,6 +39,8 @@ export interface AssignmentResult {
   unassignedGroupIds: string[];
   /** Số GV buộc phải vượt giới hạn bảng điểm (chỉ xảy ra khi không còn cách nào khác). */
   workbookLimitViolations?: number;
+  /** Số bảng điểm buộc phải có hơn 2 GV chấm (chỉ xảy ra khi không còn cách nào khác). */
+  workbookGraderViolations?: number;
 }
 
 /** Số GV ưu tiên chấm nhiều tối đa. */
@@ -54,6 +58,7 @@ interface Ctx {
   lecturerIds: string[];
   target: number[];
   maxClusters: number[];
+  maxGradersPerCluster: number;
   isPriority: boolean[];
   mode: BalanceMode;
   clusters: Array<{ id: string; groupIdx: number[]; eligibleCount: number; totalSize: number }>;
@@ -65,12 +70,14 @@ interface Solution {
   groupCount: number[];
   studentCount: number[];
   clusterCounts: Array<Map<string, number>>;
+  clusterGraders: Map<string, Set<number>>;
   unassigned: number;
 }
 
 interface Score {
   unassigned: number;
-  violations: number;
+  gvViolations: number;
+  graderViolations: number;
   imbalance: number;
   pieces: number;
   spread: number;
@@ -115,6 +122,7 @@ export function suggestAssignment(
   const isPriority = weights.map((w) => w > 1);
   const maxNormal = options.maxWorkbooksPerLecturer ?? 2;
   const maxPriority = options.maxWorkbooksPerPriorityLecturer ?? 3;
+  const maxGradersPerCluster = options.maxGradersPerWorkbook ?? 2;
 
   if (eligibleGroups.length === 0) {
     return {
@@ -176,6 +184,7 @@ export function suggestAssignment(
     lecturerIds,
     target,
     maxClusters: isPriority.map((p) => (p ? maxPriority : maxNormal)),
+    maxGradersPerCluster,
     isPriority,
     mode,
     clusters,
@@ -207,7 +216,8 @@ export function suggestAssignment(
           bestScore = score;
           if (
             score.unassigned === 0 &&
-            score.violations === 0 &&
+            score.gvViolations === 0 &&
+            score.graderViolations === 0 &&
             score.imbalance === 0 &&
             score.pieces <= lowerBoundPieces
           ) {
@@ -237,7 +247,8 @@ export function suggestAssignment(
       isPriority: isPriority[li],
     })),
     unassignedGroupIds,
-    workbookLimitViolations: bestScore!.violations,
+    workbookLimitViolations: bestScore!.gvViolations,
+    workbookGraderViolations: bestScore!.graderViolations,
   };
 }
 
@@ -271,6 +282,7 @@ function emptySolution(ctx: Ctx): Solution {
     groupCount: new Array(n).fill(0),
     studentCount: new Array(n).fill(0),
     clusterCounts: Array.from({ length: n }, () => new Map<string, number>()),
+    clusterGraders: new Map<string, Set<number>>(),
     unassigned: 0,
   };
 }
@@ -281,10 +293,42 @@ function realClusterCount(map: Map<string, number>): number {
   return n;
 }
 
-function clusterOk(ctx: Ctx, sol: Solution, li: number, cluster: string): boolean {
+function graderSlotOk(
+  ctx: Ctx,
+  sol: Solution,
+  li: number,
+  cluster: string,
+  removingFromLi?: number,
+): boolean {
+  if (cluster === DEFAULT_CLUSTER) return true;
+  if ((sol.clusterCounts[li].get(cluster) ?? 0) > 0) return true;
+  const current = sol.clusterGraders.get(cluster)?.size ?? 0;
+  const freed =
+    removingFromLi !== undefined &&
+    removingFromLi !== li &&
+    (sol.clusterCounts[removingFromLi].get(cluster) ?? 0) === 1
+      ? 1
+      : 0;
+  return current - freed < ctx.maxGradersPerCluster;
+}
+
+function lecturerSlotOk(ctx: Ctx, sol: Solution, li: number, cluster: string): boolean {
   if (cluster === DEFAULT_CLUSTER) return true;
   const map = sol.clusterCounts[li];
   return (map.get(cluster) ?? 0) > 0 || realClusterCount(map) < ctx.maxClusters[li];
+}
+
+function clusterOk(
+  ctx: Ctx,
+  sol: Solution,
+  li: number,
+  cluster: string,
+  removingFromLi?: number,
+): boolean {
+  return (
+    lecturerSlotOk(ctx, sol, li, cluster) &&
+    graderSlotOk(ctx, sol, li, cluster, removingFromLi)
+  );
 }
 
 function place(ctx: Ctx, sol: Solution, gi: number, li: number) {
@@ -293,7 +337,16 @@ function place(ctx: Ctx, sol: Solution, gi: number, li: number) {
   sol.groupCount[li] += 1;
   sol.studentCount[li] += ctx.groups[gi].studentCount;
   const c = ctx.clusterOf[gi];
-  sol.clusterCounts[li].set(c, (sol.clusterCounts[li].get(c) ?? 0) + 1);
+  const prev = sol.clusterCounts[li].get(c) ?? 0;
+  sol.clusterCounts[li].set(c, prev + 1);
+  if (prev === 0 && c !== DEFAULT_CLUSTER) {
+    let set = sol.clusterGraders.get(c);
+    if (!set) {
+      set = new Set<number>();
+      sol.clusterGraders.set(c, set);
+    }
+    set.add(li);
+  }
 }
 
 function unplace(ctx: Ctx, sol: Solution, gi: number) {
@@ -305,8 +358,12 @@ function unplace(ctx: Ctx, sol: Solution, gi: number) {
   sol.studentCount[li] -= ctx.groups[gi].studentCount;
   const c = ctx.clusterOf[gi];
   const next = (sol.clusterCounts[li].get(c) ?? 1) - 1;
-  if (next <= 0) sol.clusterCounts[li].delete(c);
-  else sol.clusterCounts[li].set(c, next);
+  if (next <= 0) {
+    sol.clusterCounts[li].delete(c);
+    sol.clusterGraders.get(c)?.delete(li);
+  } else {
+    sol.clusterCounts[li].set(c, next);
+  }
 }
 
 function construct(
@@ -344,7 +401,13 @@ function construct(
       const canServe = (li: number) => remaining.some((gi) => !ctx.excluded[gi].has(li));
       let cands = order.filter((li) => canServe(li) && clusterOk(ctx, sol, li, cluster.id));
       if (cands.length === 0) {
-        // Bất khả kháng: chỉ còn cách vượt giới hạn bảng điểm.
+        cands = order.filter((li) => canServe(li) && graderSlotOk(ctx, sol, li, cluster.id));
+      }
+      if (cands.length === 0) {
+        cands = order.filter((li) => canServe(li) && lecturerSlotOk(ctx, sol, li, cluster.id));
+      }
+      if (cands.length === 0) {
+        // Bất khả kháng: chỉ còn cách vượt cả hai giới hạn.
         cands = order.filter(canServe);
       }
       if (cands.length === 0) {
@@ -448,7 +511,7 @@ function rebalanceGroups(ctx: Ctx, sol: Solution) {
           const c = ctx.clusterOf[gi];
           for (let next = 0; next < n; next += 1) {
             if (visited.has(next) || ctx.excluded[gi].has(next)) continue;
-            if (!clusterOk(ctx, sol, next, c)) continue;
+            if (!clusterOk(ctx, sol, next, c, cur)) continue;
             visited.add(next);
             parent.set(next, { from: cur, gi });
             queue.push(next);
@@ -488,7 +551,7 @@ function rebalanceStudents(ctx: Ctx, sol: Solution) {
       const s = ctx.size[gi];
       const c = ctx.clusterOf[gi];
       for (let b = 0; b < n && !improved; b += 1) {
-        if (b === a || ctx.excluded[gi].has(b) || !clusterOk(ctx, sol, b, c)) continue;
+        if (b === a || ctx.excluded[gi].has(b) || !clusterOk(ctx, sol, b, c, a)) continue;
         const before = dev(a) ** 2 + dev(b) ** 2;
         const after = dev(a, -s) ** 2 + dev(b, s) ** 2;
         if (after < before - 1e-9) {
@@ -523,7 +586,8 @@ function rebalanceStudents(ctx: Ctx, sol: Solution) {
 }
 
 function scoreOf(ctx: Ctx, sol: Solution): Score {
-  let violations = 0;
+  let gvViolations = 0;
+  let graderViolations = 0;
   let pieces = 0;
   let imbalance = 0;
   let maxDev = -Infinity;
@@ -531,16 +595,22 @@ function scoreOf(ctx: Ctx, sol: Solution): Score {
   for (let li = 0; li < ctx.lecturerIds.length; li += 1) {
     const k = realClusterCount(sol.clusterCounts[li]);
     pieces += k;
-    if (k > ctx.maxClusters[li]) violations += 1;
+    if (k > ctx.maxClusters[li]) gvViolations += 1;
     const d = sol.load[li] - ctx.target[li];
     imbalance += Math.abs(d);
     maxDev = Math.max(maxDev, d);
     minDev = Math.min(minDev, d);
   }
+  for (const [cid, graders] of sol.clusterGraders.entries()) {
+    if (cid !== DEFAULT_CLUSTER && graders.size > ctx.maxGradersPerCluster) {
+      graderViolations += 1;
+    }
+  }
   const unassigned = sol.assign.filter((li) => li < 0).length;
   return {
     unassigned,
-    violations,
+    gvViolations,
+    graderViolations,
     imbalance: ctx.mode === "groups" ? imbalance : Math.round(maxDev - minDev),
     pieces,
     spread: Math.round((maxDev - minDev) * 100),
@@ -550,7 +620,7 @@ function scoreOf(ctx: Ctx, sol: Solution): Score {
 function compareScore(a: Score, b: Score): number {
   return (
     a.unassigned - b.unassigned ||
-    a.violations - b.violations ||
+    a.gvViolations + a.graderViolations - (b.gvViolations + b.graderViolations) ||
     a.imbalance - b.imbalance ||
     a.pieces - b.pieces ||
     a.spread - b.spread

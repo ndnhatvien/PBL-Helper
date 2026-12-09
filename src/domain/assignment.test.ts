@@ -276,4 +276,37 @@ describe("phân công giảng viên chấm", () => {
       Math.max(...result.workload.filter((w) => !w.isPriority).map((w) => w.groupCount)),
     );
   });
+
+  it("mỗi bảng điểm được phân công cho tối đa 2 giảng viên chấm", () => {
+    // 2 bảng điểm lớn (wb1: 12 nhóm, wb2: 8 nhóm) và 4 GV chấm (target mỗi GV = 5 nhóm).
+    // Nếu chia tùy tiện, wb1 (12 nhóm) có thể bị xé cho 3 GV; ràng buộc mới buộc wb1 tối đa 2 GV.
+    const testGroups: AssignmentGroupInput[] = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        id: `wb1_g${i}`,
+        groupCode: `WB1-N${i + 1}`,
+        studentCount: 3,
+        sourceWorkbookId: "wb1",
+      })),
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `wb2_g${i}`,
+        groupCode: `WB2-N${i + 1}`,
+        studentCount: 3,
+        sourceWorkbookId: "wb2",
+      })),
+    ];
+    const result = suggestAssignment(testGroups, ["gv1", "gv2", "gv3", "gv4"], "groups");
+    expect(result.unassignedGroupIds).toHaveLength(0);
+    expect(result.workbookGraderViolations).toBe(0);
+
+    const gradersByWb = new Map<string, Set<string>>();
+    for (const g of testGroups) {
+      const grader = result.assignments[g.id];
+      const set = gradersByWb.get(g.sourceWorkbookId!) ?? new Set<string>();
+      set.add(grader);
+      gradersByWb.set(g.sourceWorkbookId!, set);
+    }
+    for (const graders of gradersByWb.values()) {
+      expect(graders.size).toBeLessThanOrEqual(2);
+    }
+  });
 });

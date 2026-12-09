@@ -390,10 +390,22 @@ export function GroupsPage({
     setData(nextData);
     window.scrollTo({ top: 0, behavior: "smooth" });
 
+    const limitNotes: string[] = [];
+    if ((result.workbookLimitViolations ?? 0) > 0) {
+      limitNotes.push(
+        `${result.workbookLimitViolations} GV buộc phải vượt giới hạn bảng điểm`,
+      );
+    }
+    if ((result.workbookGraderViolations ?? 0) > 0) {
+      limitNotes.push(
+        `${result.workbookGraderViolations} bảng điểm buộc phải có hơn 2 GV chấm`,
+      );
+    }
     const limitNote =
-      (result.workbookLimitViolations ?? 0) > 0
-        ? ` Lưu ý: ${result.workbookLimitViolations} GV buộc phải vượt giới hạn bảng điểm (do ràng buộc GVHD) — hãy cân nhắc thêm GV hoặc GV ưu tiên.`
+      limitNotes.length > 0
+        ? ` Lưu ý: ${limitNotes.join(" và ")} (do ràng buộc GVHD / chia nhóm) — hãy cân nhắc thêm GV hoặc GV ưu tiên.`
         : "";
+    const hasViolations = limitNotes.length > 0;
     const priorityNote =
       priorityLecturers.length > 0
         ? ` GV ưu tiên chấm nhiều: ${priorityLecturers.map((l) => `${l.displayName} (×${l.gradingWeight})`).join(", ")}.`
@@ -406,8 +418,8 @@ export function GroupsPage({
       );
     } else {
       onNotice(
-        (result.workbookLimitViolations ?? 0) > 0 ? "warning" : "success",
-        `${createdCount > 0 ? `Đã tự động tạo ${createdCount} nhóm từ file nguồn và ` : ""}Đã gợi ý phân công thành công ${assignedCount} nhóm theo ${mode === "students" ? "số sinh viên" : "số nhóm"} (tuyệt đối không phân công GVHD tự chấm; mỗi GV tối đa 2 bảng điểm, GV ưu tiên tối đa 3).${priorityNote}${limitNote}`,
+        hasViolations ? "warning" : "success",
+        `${createdCount > 0 ? `Đã tự động tạo ${createdCount} nhóm từ file nguồn và ` : ""}Đã gợi ý phân công thành công ${assignedCount} nhóm theo ${mode === "students" ? "số sinh viên" : "số nhóm"} (tuyệt đối không phân công GVHD tự chấm; mỗi GV tối đa 2 bảng điểm, GV ưu tiên tối đa 3; mỗi bảng điểm tối đa 2 GV chấm).${priorityNote}${limitNote}`,
       );
     }
   }
@@ -524,8 +536,8 @@ export function GroupsPage({
           ⭐ <strong>GV ưu tiên chấm nhiều</strong> ({priorityLecturers.length}/{MAX_PRIORITY_GRADERS}):
           tick cột "Ưu tiên" trong bảng dưới (tối đa {MAX_PRIORITY_GRADERS} GV) và chọn hệ số tải. GV ưu
           tiên nhận số {mode === "students" ? "sinh viên" : "nhóm"} gấp hệ số đó so với GV khác và được chấm tối
-          đa <strong>3 bảng điểm</strong>; các GV còn lại tối đa <strong>2 bảng điểm</strong>. Bấm "Gợi ý phân
-          công tự động" để áp dụng.
+          đa <strong>3 bảng điểm</strong>; các GV còn lại tối đa <strong>2 bảng điểm</strong>; mỗi bảng điểm
+          tối đa <strong>2 GV chấm</strong>. Bấm "Gợi ý phân công tự động" để áp dụng.
         </div>
 
         <div className="table-wrap">
