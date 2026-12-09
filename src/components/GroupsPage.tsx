@@ -33,6 +33,8 @@ import {
 } from "./shared";
 import { LecturersPanel } from "./LecturersPanel";
 import { isBarredGroupCode } from "../utils/text";
+import { exportAdvisorWorkbooks, type AdvisorExportFile } from "../excel/advisor";
+import { arrayBufferToBlob, downloadBlob } from "../utils/base64";
 
 interface GroupsPageProps {
   data: AppData;
@@ -69,6 +71,7 @@ export function GroupsPage({
   const [selectedLecturerTab, setSelectedLecturerTab] = useState<string>("all");
   const [viewLayout, setViewLayout] = useState<"lecturers" | "flat">("lecturers");
   const [searchQuery, setSearchQuery] = useState("");
+  const [exportedStudentFiles, setExportedStudentFiles] = useState<AdvisorExportFile[]>([]);
 
   const availableStudents = useMemo(() => getAvailableStudents(context), [context]);
   const availableWithGroup = useMemo(
@@ -424,6 +427,36 @@ export function GroupsPage({
     }
   }
 
+  function handleExportStudentSchedule() {
+    if (!batch) return;
+    if (context.sourceWorkbooks.length === 0) {
+      onNotice("danger", "Chưa có file nguồn từ Bước 2 để xuất.");
+      return;
+    }
+    const files = exportAdvisorWorkbooks({
+      batch,
+      students: context.students,
+      groups: context.groups,
+      members: context.members,
+      lecturers: context.lecturers,
+      sourceWorkbooks: context.sourceWorkbooks,
+    });
+    if (files.length === 0) {
+      onNotice("danger", "Không xuất được file nào (không tìm thấy sheet nguồn).");
+      return;
+    }
+    setExportedStudentFiles(files);
+    files.forEach((file, index) => {
+      window.setTimeout(() => {
+        downloadBlob(arrayBufferToBlob(file.buffer), file.fileName);
+      }, index * 250);
+    });
+    onNotice(
+      "success",
+      `Đã tạo ${files.length} file Excel phân phòng & GV chấm để gửi sinh viên. Nếu trình duyệt chặn tải nhiều file, hãy tải từng file bên dưới.`,
+    );
+  }
+
   return (
     <div className="page">
       <PageHeader
@@ -661,6 +694,58 @@ export function GroupsPage({
               )}
             </tbody>
           </table>
+        </div>
+
+        <div
+          style={{
+            marginTop: "16px",
+            padding: "12px 16px",
+            background: "var(--surface-sunken)",
+            border: "1px solid var(--border-soft)",
+            borderRadius: "8px",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: "12px",
+              flexWrap: "wrap",
+            }}
+          >
+            <div>
+              <strong>📤 Xuất file gửi sinh viên (kèm Phòng &amp; GV Chấm)</strong>
+              <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.86rem" }}>
+                Dựa trên các file nguồn ở Bước 2, giữ nguyên định dạng gốc và bổ sung 2 cột{" "}
+                <strong>Phòng</strong> và <strong>GV Chấm</strong> để sinh viên biết bảo vệ với thầy/cô nào,
+                phòng nào.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={context.sourceWorkbooks.length === 0}
+              onClick={handleExportStudentSchedule}
+            >
+              📥 Xuất file gửi SV ({context.sourceWorkbooks.length} file)
+            </button>
+          </div>
+
+          {exportedStudentFiles.length > 0 ? (
+            <div style={{ marginTop: "12px", display: "flex", flexWrap: "wrap", gap: "8px" }}>
+              {exportedStudentFiles.map((file) => (
+                <button
+                  key={file.workbook.id}
+                  type="button"
+                  className="button small ghost"
+                  onClick={() => downloadBlob(arrayBufferToBlob(file.buffer), file.fileName)}
+                >
+                  ⬇️ {file.fileName} ({file.studentCount} SV)
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       </section>
 
