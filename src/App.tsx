@@ -522,6 +522,7 @@ export default function App() {
             onCreateDemo={handleDemo}
             onReset={resetData}
             onNavigate={(next) => setPage(next as PageId)}
+            onNotice={onNotice}
             notice={notice}
             onCloseNotice={() => setNotice(null)}
           />

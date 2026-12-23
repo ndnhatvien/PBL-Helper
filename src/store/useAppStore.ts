@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import type { AppData } from "./store";
-import { createEmptyData, loadData, saveData, STORAGE_KEY } from "./store";
+import { createEmptyData, loadData, mergeAppDataByBatch, saveData, STORAGE_KEY } from "./store";
 import { isSupabaseConfigured } from "../supabase/supabaseClient";
 import {
   fetchAppDataFromSupabase,
@@ -47,7 +47,7 @@ export function useAppStore(userId?: string | null): {
 
   // 2. Tự động đồng bộ lên Supabase nếu có activeBatchId và đã đăng nhập
   useEffect(() => {
-    if (!isCloudConfigured || !data.activeBatchId) return;
+    if (!isCloudConfigured || !userId || !data.activeBatchId) return;
 
     if (saveTimeoutRef.current) {
       window.clearTimeout(saveTimeoutRef.current);
@@ -71,18 +71,14 @@ export function useAppStore(userId?: string | null): {
     };
   }, [data, isCloudConfigured, userId]);
 
-  // 3. Hàm tải lại dữ liệu mới nhất từ Cloud
+  // 3. Hàm tải lại dữ liệu mới nhất từ Cloud (gộp theo đợt thi, KHÔNG xóa mất đợt cục bộ chưa đồng bộ)
   const reloadFromCloud = useCallback(async () => {
     if (!isCloudConfigured) return;
     setIsCloudSyncing(true);
     try {
       const res = await fetchAppDataFromSupabase();
       if (res.data && res.data.batches && res.data.batches.length > 0) {
-        setData((prev) => ({
-          ...prev,
-          ...res.data,
-          activeBatchId: prev.activeBatchId || res.data!.batches![0].id,
-        }));
+        setData((prev) => mergeAppDataByBatch(prev, res.data!));
       }
     } finally {
       setIsCloudSyncing(false);

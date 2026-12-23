@@ -1,9 +1,16 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ExamBatch } from "../types";
 import type { AppData } from "../store/store";
 import type { DashboardStats } from "../domain/selectors";
-import { buildBatch } from "../store/store";
+import {
+  buildBatch,
+  extractSingleBatchAppData,
+  mergeAppDataByBatch,
+  parseBackupJson,
+} from "../store/store";
 import { addBatch } from "../store/actions";
+import { downloadBlob } from "../utils/base64";
+import { safeFileName } from "../excel/grader";
 import {
   Badge,
   EmptyState,
@@ -21,6 +28,7 @@ interface DashboardProps {
   onCreateDemo: () => void;
   onReset: () => void;
   onNavigate: (page: string) => void;
+  onNotice?: (tone: "info" | "success" | "warning" | "danger", text: string) => void;
   notice: { tone: "info" | "success" | "warning" | "danger"; text: string } | null;
   onCloseNotice: () => void;
 }
@@ -33,9 +41,11 @@ export function DashboardPage({
   onCreateDemo,
   onReset,
   onNavigate,
+  onNotice,
   notice,
   onCloseNotice,
 }: DashboardProps) {
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [name, setName] = useState("");
   const [term, setTerm] = useState("");
   const [examDate, setExamDate] = useState("");
@@ -90,6 +100,57 @@ export function DashboardPage({
     setConfirmed(false);
   }
 
+  function handleExportBatchBackup(targetBatchId?: string) {
+    const payload = targetBatchId
+      ? extractSingleBatchAppData(data, targetBatchId)
+      : data;
+    if (!payload || payload.batches.length === 0) {
+      onNotice?.("warning", "Chưa có đợt thi nào để sao lưu.");
+      return;
+    }
+    const targetBatch = targetBatchId
+      ? data.batches.find((b) => b.id === targetBatchId)
+      : null;
+    const label = targetBatch
+      ? `SaoLuu_${safeFileName(targetBatch.name)}.json`
+      : `SaoLuu_PBL_TatCa_${new Date().toISOString().slice(0, 10)}.json`;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    downloadBlob(blob, label);
+    onNotice?.("success", `Đã tải file sao lưu "${label}".`);
+  }
+
+  async function handleImportBackupFile(file: File | undefined) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseBackupJson(text);
+      if (parsed.error || !parsed.data) {
+        onNotice?.("danger", parsed.error || "File sao lưu không hợp lệ.");
+        return;
+      }
+      const merged = mergeAppDataByBatch(data, parsed.data, {
+        selectIncomingBatch: true,
+      });
+      onDataChange(merged);
+      const batchNames = parsed.data.batches.map((b) => b.name).join(", ");
+      onNotice?.(
+        "success",
+        `Đã khôi phục ${parsed.data.batches.length} đợt thi (${batchNames}) với ${parsed.data.students.length} sinh viên và ${parsed.data.groups.length} nhóm.`,
+      );
+    } catch (err) {
+      onNotice?.(
+        "danger",
+        `Không thể đọc file sao lưu: ${err instanceof Error ? err.message : "lỗi không xác định"}`,
+      );
+    } finally {
+      if (backupInputRef.current) {
+        backupInputRef.current.value = "";
+      }
+    }
+  }
+
   return (
     <div className="page">
       <PageHeader
@@ -97,6 +158,29 @@ export function DashboardPage({
         description="Theo dõi dữ liệu nguồn, nhóm PBL, phân công chấm và tiến độ rà soát điểm."
         actions={
           <>
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: "none" }}
+              onChange={(e) => handleImportBackupFile(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => backupInputRef.current?.click()}
+            >
+              📂 Khôi phục từ file .json
+            </button>
+            {batch ? (
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => handleExportBatchBackup(batch.id)}
+              >
+                💾 Sao lưu đợt này (.json)
+              </button>
+            ) : null}
             <button type="button" className="button secondary" onClick={() => onNavigate("import")}>
               Nhập Excel
             </button>
@@ -310,11 +394,29 @@ export function DashboardPage({
             </ul>
           )}
           <hr />
-          <h3>Dữ liệu cục bộ</h3>
+          <h3>Sao lưu &amp; Dữ liệu cục bộ</h3>
           <p className="muted">
             Toàn bộ dữ liệu và file gốc (dạng base64) nằm trong localStorage của trình duyệt này.
-            Xóa dữ liệu trình duyệt sẽ mất dữ liệu. Dung lượng localStorage thường giới hạn khoảng 5–10 MB.
+            Bạn có thể tải file <code>.json</code> để sao lưu dự phòng hoặc khôi phục lại đợt thi bất cứ lúc nào.
           </p>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => backupInputRef.current?.click()}
+            >
+              📂 Nhập / Khôi phục từ file .json
+            </button>
+            {data.batches.length > 0 ? (
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => handleExportBatchBackup()}
+              >
+                💾 Sao lưu tất cả đợt thi (.json)
+              </button>
+            ) : null}
+          </div>
           <button
             type="button"
             className="button danger"
