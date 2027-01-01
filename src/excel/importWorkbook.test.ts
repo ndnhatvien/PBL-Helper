@@ -1,8 +1,6 @@
-import { readdirSync, readFileSync } from "node:fs";
-import path from "node:path";
+import * as XLSX from "xlsx";
 import { describe, expect, it } from "vitest";
 import {
-  analyzeWorkbook,
   detectMapping,
   findCrossFileDuplicateIssues,
   mergeDuplicatePendingWorkbooks,
@@ -23,7 +21,6 @@ import {
 } from "../store/actions";
 import { createEmptyData } from "../store/store";
 import { buildScenario } from "../test/scenario";
-import { arrayBufferToBase64 } from "../utils/base64";
 import type { ParsedStudentRow, PendingWorkbook } from "../types";
 import {
   makeSourceWorkbook,
@@ -39,15 +36,46 @@ const sampleStudents: TestStudentInput[] = [
   { mssv: "1002", name: "Trần Thị Bình", className: "24DT1" },
 ];
 
+// Tất cả dữ liệu kiểm thử được tạo trong bộ nhớ, không lấy từ danh sách thật.
+const demoCourse = (suffix: string) => `9000000000000${suffix}`;
+const demoRows = (suffix: string, count: number): TestStudentInput[] =>
+  Array.from({ length: count }, (_, index) => ({
+    mssv: `TEST-${suffix}-${String(index + 1).padStart(3, "0")}`,
+    name: `Sinh viên giả lập ${suffix}-${index + 1}`,
+    className: "LOP-MAU",
+  }));
+const demoCkName = "Bang_diem_DEMO38B_CK.xlsx";
+function mockGradePending() {
+  return pendingFrom({
+    ...makeSourceWorkbook("Bảng điểm thành phần", demoCourse("38B"), "PBL 2: Môn học mẫu", demoRows("38B", 36)),
+    fileName: demoCkName,
+  });
+}
+function mockDstsPendings() {
+  const classes = [["38A", 42], ["38B", 36], ["39A", 31], ["39B", 31], ["40", 31], ["41", 30], ["42", 30]] as const;
+  return classes.map(([suffix, count], index) => {
+    const workbook = XLSX.utils.book_new();
+    const rows: unknown[][] = [
+      ["DANH SÁCH THI KẾT THÚC HỌC PHẦN"],
+      ["Mã lớp học phần", demoCourse(suffix)],
+      ["Tên học phần", "PBL 2: Môn học mẫu"],
+      ["Giảng viên", `Giảng viên mẫu ${index + 1}`],
+      [], [], [], [], [],
+      ["STT", "Số thẻ", "Họ tên", "Lớp sinh hoạt", "Nhóm", "Điểm", null],
+      [null, null, null, null, null, "Số", "Chữ"],
+      ...demoRows(suffix, count).map((student, i) => [i + 1, student.mssv, student.name, student.className, null, null, null]),
+    ];
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), "DSTS mẫu");
+    return pendingFrom({
+      fileName: `DEMO${suffix}-_DSTS.xlsx`,
+      buffer: XLSX.write(workbook, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    });
+  });
+}
+
 describe("đọc file Excel mẫu", () => {
   it("đọc đúng sheet, header, mapping, metadata và 36 sinh viên", () => {
-    const filePath = path.resolve(process.cwd(), "mau", "Bang_diem_106337026102438B_CK.xlsx");
-    const bytes = new Uint8Array(readFileSync(filePath));
-    const pending = analyzeWorkbook({
-      fileName: "Bang_diem_106337026102438B_CK.xlsx",
-      fileSize: bytes.byteLength,
-      base64: arrayBufferToBase64(bytes.buffer as ArrayBuffer),
-    }).pending;
+    const pending = mockGradePending();
 
     expect(pending.sheetName).toBe("Bảng điểm thành phần");
     expect(pending.headerRow).toBe(2);
@@ -61,33 +89,21 @@ describe("đọc file Excel mẫu", () => {
       advisor: null,
       score: 5,
     });
-    expect(pending.metaCourseCode).toBe("106337026102438B");
-    expect(pending.metaCourseName).toBe("PBL 2: Thiết kế mạch điện tử");
+    expect(pending.metaCourseCode).toBe(demoCourse("38B"));
+    expect(pending.metaCourseName).toBe("PBL 2: Môn học mẫu");
     expect(pending.rows).toHaveLength(36);
-    expect(pending.rows[0]?.mssv).toBe("106210004");
-    expect(pending.rows[0]?.courseCode).toBe("106337026102438B");
-    expect(pending.rows[35]?.mssv).toBe("106240207");
+    expect(pending.rows[0]?.mssv).toBe("TEST-38B-001");
+    expect(pending.rows[0]?.courseCode).toBe(demoCourse("38B"));
+    expect(pending.rows[35]?.mssv).toBe("TEST-38B-036");
     expect(pending.errors).toEqual([]);
     expect(pending.warnings.join(" ")).toContain("lặp lại tiêu đề");
     expect(pendingHasBlockingErrors(pending)).toBe(false);
     expect(pending.sourceTemplate).toBe("bang_diem");
   });
 
-  it("đọc toàn bộ 7 file mẫu DSTS trong ./mau/Danh sachs PBL2/ và xuất điểm lại đúng cột Điểm (Số)", () => {
-    const dirPath = path.resolve(process.cwd(), "mau", "Danh sachs PBL2");
-    const fileNames = readdirSync(dirPath)
-      .filter((f) => f.endsWith(".xlsx"))
-      .sort();
-    expect(fileNames).toHaveLength(7);
-
-    const pendings = fileNames.map((fileName) => {
-      const bytes = new Uint8Array(readFileSync(path.join(dirPath, fileName)));
-      return analyzeWorkbook({
-        fileName,
-        fileSize: bytes.byteLength,
-        base64: arrayBufferToBase64(bytes.buffer as ArrayBuffer),
-      }).pending;
-    });
+  it("đọc 7 file DSTS giả lập và xuất điểm lại đúng cột Điểm (Số)", () => {
+    const pendings = mockDstsPendings();
+    expect(pendings).toHaveLength(7);
 
     for (const pending of pendings) {
       expect(pending.sourceTemplate).toBe("dsts");
@@ -103,8 +119,8 @@ describe("đọc file Excel mẫu", () => {
       expect(pendingHasBlockingErrors(pending)).toBe(false);
     }
 
-    expect(pendings[0]?.metaCourseCode).toBe("106337026102438A");
-    expect(pendings[0]?.metaLecturerName).toBe("Huỳnh Thanh Tùng");
+    expect(pendings[0]?.metaCourseCode).toBe(demoCourse("38A"));
+    expect(pendings[0]?.metaLecturerName).toBe("Giảng viên mẫu 1");
     expect(pendings[0]?.rows).toHaveLength(42);
 
     const totalRows = pendings.reduce((sum, item) => sum + item.rows.length, 0);
@@ -150,30 +166,13 @@ describe("đọc file Excel mẫu", () => {
   });
 
   it("hỗ trợ mix giữa 2 mẫu (Bảng điểm thành phần + DSTS) và tự động gộp khi trùng lớp học phần", () => {
-    const ckPath = path.resolve(process.cwd(), "mau", "Bang_diem_106337026102438B_CK.xlsx");
-    const ckBytes = new Uint8Array(readFileSync(ckPath));
-    const ckPending = analyzeWorkbook({
-      fileName: "Bang_diem_106337026102438B_CK.xlsx",
-      fileSize: ckBytes.byteLength,
-      base64: arrayBufferToBase64(ckBytes.buffer as ArrayBuffer),
-    }).pending;
+    const ckPending = mockGradePending();
 
     // Giả lập thầy cô đã điền mã nhóm vào file Bảng điểm thành phần 38B
     ckPending.rows[0].groupCode = "N38B_01";
     ckPending.rows[1].groupCode = "N38B_01";
 
-    const dirPath = path.resolve(process.cwd(), "mau", "Danh sachs PBL2");
-    const dstsFiles = readdirSync(dirPath)
-      .filter((f) => f.endsWith(".xlsx"))
-      .sort();
-    const dstsPendings = dstsFiles.map((fileName) => {
-      const bytes = new Uint8Array(readFileSync(path.join(dirPath, fileName)));
-      return analyzeWorkbook({
-        fileName,
-        fileSize: bytes.byteLength,
-        base64: arrayBufferToBase64(bytes.buffer as ArrayBuffer),
-      }).pending;
-    });
+    const dstsPendings = mockDstsPendings();
 
     // Mix tất cả: 1 file mẫu Bảng điểm (38B) + 7 file mẫu DSTS (trong đó có cả 38B trùng 36 SV)
     const mixedAll = [ckPending, ...dstsPendings];
@@ -182,15 +181,15 @@ describe("đọc file Excel mẫu", () => {
 
     const merged = mergeDuplicatePendingWorkbooks(mixedAll, []);
     expect(merged.mergedStudentCount).toBe(36);
-    expect(merged.removedFileNames).toEqual(["106337026102438B-_DSTS.xlsx"]);
+    expect(merged.removedFileNames).toEqual(["DEMO38B-_DSTS.xlsx"]);
     expect(merged.workbooks).toHaveLength(7);
     expect(findCrossFileDuplicateIssues(merged.workbooks, [])).toEqual([]);
 
     // File 38B giữ lại được bổ sung tên giảng viên từ mẫu DSTS và vẫn giữ mã nhóm từ mẫu Bảng điểm
     const kept38B = merged.workbooks.find(
-      (wb) => wb.fileName === "Bang_diem_106337026102438B_CK.xlsx",
+      (wb) => wb.fileName === demoCkName,
     );
-    expect(kept38B?.metaLecturerName).toBe("Nguyễn Duy Nhật Viễn");
+    expect(kept38B?.metaLecturerName).toBe("Giảng viên mẫu 2");
     expect(kept38B?.rows[0]?.groupCode).toBe("N38B_01");
 
     // Commit và tự tạo nhóm kèm GVHD mặc định từ metadata
@@ -208,7 +207,7 @@ describe("đọc file Excel mẫu", () => {
     const advisor = autoGroups.data.lecturers.find(
       (l) => l.id === createdGroup?.defaultAdvisorId,
     );
-    expect(advisor?.displayName).toBe("Nguyễn Duy Nhật Viễn");
+    expect(advisor?.displayName).toBe("Giảng viên mẫu 2");
   });
 });
 

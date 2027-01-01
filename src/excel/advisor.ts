@@ -57,6 +57,7 @@ export function exportAdvisorWorkbooks(
     const workbook = XLSX.read(new Uint8Array(buffer), {
       type: "array",
       cellDates: false,
+      cellStyles: true,
     });
 
     const sheet = workbook.Sheets[sourceWorkbook.sheetName];
@@ -118,6 +119,10 @@ export function exportAdvisorWorkbooks(
     sheet["!ref"] = XLSX.utils.encode_range(range);
 
     const cols = Array.isArray(sheet["!cols"]) ? [...sheet["!cols"]] : [];
+    // Chỉ hiện dải cột ẩn liên tiếp từ đầu bảng; không mở các cột ẩn khác.
+    for (let c = 0; c < roomCol && cols[c]?.hidden; c += 1) {
+      cols[c] = { ...cols[c], hidden: false };
+    }
     while (cols.length <= graderCol) cols.push({});
     cols[roomCol] = { wch: 14 };
     cols[graderCol] = { wch: 24 };
@@ -137,6 +142,7 @@ export function exportAdvisorWorkbooks(
     const outputBuffer = XLSX.write(workbook, {
       type: "array",
       bookType: "xlsx",
+      cellStyles: true,
     }) as ArrayBuffer;
 
     results.push({

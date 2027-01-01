@@ -7,4 +7,5 @@ dist
 .env.*.local
 .vercel
 bun.lock
-
+# Dữ liệu Excel cục bộ, không commit vào Git
+/mau/

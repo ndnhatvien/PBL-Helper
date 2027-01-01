@@ -30,7 +30,7 @@ Mở địa chỉ Vite in ra (mặc định `http://localhost:5173`).
   - 6 sinh viên, 3 nhóm (PBL01 có sinh viên từ cả 2 file);
   - GVHD mặc định A, GVHD ngoại lệ B cho một sinh viên;
   - giảng viên chấm C khác cả hai GVHD.
-- Hoặc tạo đợt thi mới, nhập file mẫu trong `mau/`.
+- Hoặc tạo đợt thi mới, nhập tệp Excel được phép sử dụng trên máy của bạn.
 
 Build production:
 
@@ -100,7 +100,7 @@ Kết quả đã chạy trong môi trường phát triển:
 - Chặn nhập khi: thiếu cột MSSV, MSSV trống, MSSV trùng trong sheet, trùng giữa các file đang nhập hoặc trùng với dữ liệu đã có trong đợt.
 - Giữ `originalBase64`, tên file, sheet, header row, số dòng nguồn và dữ liệu gốc của từng sinh viên.
 
-File mẫu `mau/Bang_diem_106337026102438B_CK.xlsx` đã được kiểm thử: sheet `Bảng điểm thành phần`, header dòng 3, 36 sinh viên, cột `CK` được nhận là cột điểm.
+Bộ kiểm thử tạo workbook giả lập trong bộ nhớ: sheet `Bảng điểm thành phần`, header dòng 3, 36 dòng giả lập và cột `CK` được nhận là cột điểm; không cần file dữ liệu thật.
 
 ### Xuất phiếu chấm
 
@@ -153,7 +153,6 @@ src/
   demo.ts                    # đợt demo riêng, đi qua pipeline thật
   styles.css
 scripts/e2e-ui.mjs           # smoke test trình duyệt thật
-mau/                         # file Excel mẫu
 ```
 
 Logic nghiệp vụ và xử lý Excel được tách khỏi component. Repository không có backend.
